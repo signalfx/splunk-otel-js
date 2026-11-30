@@ -486,13 +486,19 @@ bool ReadOptions(const Nan::FunctionCallbackInfo<v8::Value> &info,
                         "a positive integer.");
     return false;
   }
-  const double micros = interval.As<v8::Number>()->Value();
+  double micros = interval.As<v8::Number>()->Value();
   if (!(micros >= 1 && micros <= INT32_MAX) ||
       micros != static_cast<int64_t>(micros)) {
     Nan::ThrowRangeError("Context sampler: samplingIntervalMicroseconds must "
                          "be a positive 32-bit integer.");
     return false;
   }
+#ifdef _WIN32
+  // libuv truncates Windows condition waits to whole milliseconds.
+  if (micros < 1000) {
+    micros = 1000;
+  }
+#endif
   options->nameLength = static_cast<size_t>(utf8.length());
   memcpy(options->name, *utf8, options->nameLength);
   options->name[options->nameLength] = '\0';

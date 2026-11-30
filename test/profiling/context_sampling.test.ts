@@ -445,6 +445,16 @@ describe(
       );
     });
 
+    it('applies a 1 ms minimum sampling interval on Windows', () => {
+      for (const requested of [1, 999, 1_000, 2_000]) {
+        const handle = start({ samplingIntervalMicroseconds: requested });
+        const profile = extension.stop(handle)!;
+        const expected =
+          process.platform === 'win32' ? Math.max(1_000, requested) : requested;
+        assert.equal(profile.samplingIntervalMicroseconds, expected);
+      }
+    });
+
     it('rejects invalid sampling intervals', () => {
       for (const samplingIntervalMicroseconds of [
         0,
@@ -452,6 +462,7 @@ describe(
         NaN,
         Infinity,
         0.5,
+        999.5,
         2 ** 31,
       ]) {
         assert.throws(

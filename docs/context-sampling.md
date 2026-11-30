@@ -32,6 +32,9 @@ to the event loop. Each stack is timestamped when V8 services the request.
 Continuous profiles include stacks with no active span. Snapshots keep only
 stacks whose trace ID was selected at capture time.
 
+On Windows, the sampler uses a minimum interval of 1 ms and reports the
+effective interval in the CPU profile.
+
 Long synchronous native calls such as `crypto.pbkdf2Sync()` and garbage
 collection can delay capture. Missed intervals leave gaps in the profile.
 Even in JavaScript, expensive straight-line work can finish before the next
