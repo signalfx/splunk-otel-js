@@ -118,6 +118,7 @@ struct Profiler {
   uint64_t dropped;
   uint64_t registrationMissesAtStart;
   int64_t startTime;
+  int64_t startupEndMicros;
   int64_t wallStartTime;
   int64_t startDuration;
   // All mutations and destruction run with SIGPROF blocked
@@ -739,10 +740,13 @@ bool Start(Profiler *profiler) {
     Nan::ThrowError("Signal sampler: V8 could not start profiling.");
     return false;
   }
-  if (!InstallHandler()) {
+  profiler->startupEndMicros = MonotonicMicros();
+  if (profiler->startupEndMicros == 0 || !InstallHandler()) {
     auto *profile = StopV8Profiler(profiler, ApplicationSigprofAction());
     if (profile) profile->Delete();
-    Nan::ThrowError("Signal sampler: unable to chain V8's SIGPROF handler.");
+    Nan::ThrowError(profiler->startupEndMicros == 0
+        ? "Signal sampler: unable to read CLOCK_MONOTONIC."
+        : "Signal sampler: unable to chain V8's SIGPROF handler.");
     return false;
   }
   profiler->activeSchedule = schedule;
@@ -838,7 +842,12 @@ v8::Local<v8::Object> Convert(Profiler *profiler, v8::CpuProfile *profile,
     const bool matched = match != end && match->from <= time &&
         (match + 1 == end || (match + 1)->from > time);
 
-    if (!matched) ++unmatched;
+    if (!matched) {
+      // StartProfiling captures its caller while SIGPROF is blocked. A real
+      // signal can share the cutoff microsecond and has its own match.
+      if (time <= profiler->startupEndMicros) continue;
+      ++unmatched;
+    }
 
     const bool attachTraceContext =
         matched && match->hasContext && match->selected;

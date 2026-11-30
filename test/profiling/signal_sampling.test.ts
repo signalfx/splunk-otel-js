@@ -668,6 +668,20 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     }
   });
 
+  it('omits the synchronous V8 startup sample from every window', () => {
+    const handle = start({ samplingIntervalMicroseconds: 1_000_000 });
+    const windows = Array.from({ length: 3 }, () => extension.collect(handle));
+    windows.push(extension.stop(handle));
+    assert.ok(extension.startCpuProfiler(handle));
+    windows.push(extension.stop(handle));
+
+    for (const profile of windows) {
+      assert.ok(profile);
+      assert.equal(profile.stacktraces.length, 0);
+      assert.equal(profile.contextMisses, 0);
+    }
+  });
+
   it('drains collections and restarts a stopped handle without stale samples', () => {
     const handle = start();
     manager.with(firstContext, function beforeCollection() {
