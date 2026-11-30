@@ -19,8 +19,11 @@ import type { SpanContext } from '@opentelemetry/api';
 import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { Session } from 'node:inspector/promises';
 import { join } from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
+import type { TestContext } from 'node:test';
 import { loadExtension } from '../../src/profiling';
 import { V8InterruptProfilingContextManager } from '../../src/profiling/V8InterruptProfilingContextManager';
 import type {
@@ -49,6 +52,38 @@ const secondContext = trace.setSpanContext(ROOT_CONTEXT, secondSpan);
 function spin(durationMs = 75) {
   const end = performance.now() + durationMs;
   while (performance.now() < end) {}
+}
+
+async function countStackWalks(work: () => void) {
+  const session = new Session();
+  session.connect();
+  let interrupts = 0;
+  let walks = 0;
+  session.on('NodeTracing.dataCollected', ({ params }) => {
+    for (const { name, ph } of params.value as { name: string; ph: string }[]) {
+      if (ph === 'E') continue;
+      if (name === 'V8.InvokeApiInterruptCallbacks') interrupts++;
+      if (name === 'CaptureDetailedStackTrace') walks++;
+    }
+  });
+  try {
+    await session.post('NodeTracing.start', {
+      traceConfig: {
+        includedCategories: [
+          'v8.execute',
+          'disabled-by-default-v8.stack_trace',
+        ],
+      },
+    });
+    work();
+    const complete = once(session, 'NodeTracing.tracingComplete');
+    await session.post('NodeTracing.stop');
+    await complete;
+    assert.ok(interrupts > 0, 'V8 must have serviced a sampling interrupt');
+    return walks;
+  } finally {
+    session.disconnect();
+  }
 }
 
 function samplesIn(profile: CpuProfile, functionName: string) {
@@ -87,16 +122,18 @@ describe(
     let manager: V8InterruptProfilingContextManager;
     let previousSampler: string | undefined;
     const handles = new Set<number>();
-    let profilerNumber = 0;
+    const primary = { name: 'primary', samplingIntervalMicroseconds: 1_000 };
+    const peer = { ...primary, name: 'peer' };
 
     function start(options: Partial<NativeProfilingOptions> = {}) {
-      const handle = extension.start({
-        name: `context-sampling-test-${profilerNumber++}`,
-        samplingIntervalMicroseconds: 1000,
-        ...options,
-      });
+      const handle = extension.start({ ...primary, ...options });
       handles.add(handle);
       return handle;
+    }
+
+    function selectTrace(t: TestContext, handle: number, traceId: string) {
+      assert.ok(extension.addTraceIdFilter(handle, traceId));
+      t.after(() => extension.removeTraceIdFilter(handle, traceId));
     }
 
     before(() => {
@@ -298,7 +335,7 @@ describe(
 
     it('samples concurrent profilers at independent intervals and stops them independently', () => {
       const fast = start({ samplingIntervalMicroseconds: 1000 });
-      const slow = start({ samplingIntervalMicroseconds: 20_000 });
+      const slow = start({ ...peer, samplingIntervalMicroseconds: 20_000 });
       manager.with(firstContext, function concurrentSamplers() {
         spin();
         spin();
@@ -330,13 +367,14 @@ describe(
       assert.equal(extension.collect(slow), null);
     });
 
-    it('preserves the 11 ms continuous sampling rate alongside 10 ms snapshots', () => {
+    it('preserves the 11 ms continuous sampling rate alongside 10 ms snapshots', (t) => {
       const continuous = start({ samplingIntervalMicroseconds: 11_000 });
       const snapshot = start({
+        ...peer,
         samplingIntervalMicroseconds: 10_000,
         onlyFilteredStacktraces: true,
       });
-      assert.ok(extension.addTraceIdFilter(snapshot, firstSpan.traceId));
+      selectTrace(t, snapshot, firstSpan.traceId);
       manager.with(firstContext, () => spin(600));
 
       const snapshotCount = samplesIn(extension.stop(snapshot)!, 'spin').length;
@@ -353,9 +391,63 @@ describe(
       );
     });
 
-    it('decides trace filtering when the sample is captured', () => {
+    it('walks the stack only when a due profiler accepts the trace', async (t) => {
+      const snapshot = start({ onlyFilteredStacktraces: true });
+      selectTrace(t, snapshot, firstSpan.traceId);
+      const selected = () => manager.with(firstContext, spin);
+      const unrelated = () => manager.with(secondContext, spin);
+      const slow = start({ ...peer, samplingIntervalMicroseconds: 60_000_000 });
+      assert.equal(await countStackWalks(unrelated), 0);
+      extension.stop(slow);
+
+      extension.removeTraceIdFilter(snapshot, firstSpan.traceId);
+      assert.equal(
+        await countStackWalks(selected),
+        0,
+        'Empty filter during linger'
+      );
+
+      assert.ok(extension.addTraceIdFilter(snapshot, firstSpan.traceId));
+      assert.ok((await countStackWalks(selected)) > 0);
+      const continuous = start(peer);
+      assert.ok((await countStackWalks(unrelated)) > 0);
+      assertSamples(extension.stop(continuous)!, 'spin', secondSpan);
+      const profile = extension.stop(snapshot)!;
+      assertSamples(profile, 'spin', firstSpan);
+      assert.equal(profile.droppedSamples, 0);
+    });
+
+    it('skips stack walks after reaching the sample count limit', async () => {
+      // Keep frames shallow enough to reach the count limit before the byte limit.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const options = { samplingIntervalMicroseconds: 1 };
+      const capped = start(options);
+      const control = start({ ...peer, ...options });
+      // Drain the control so it can count ticks while the other buffer fills.
+      let samples = 0;
+      let lastSampleAt = performance.now();
+      while (samples < 11_000) {
+        spin();
+        const count = extension.collect(control)!.stacktraces.length;
+        if (count > 0) lastSampleAt = performance.now();
+        assert.ok(
+          performance.now() - lastSampleAt < 5_000,
+          'Control profiler stalled'
+        );
+        samples += count;
+      }
+      extension.stop(control);
+
+      assert.equal(await countStackWalks(spin), 0);
+      const profile = extension.collect(capped)!;
+      assert.equal(profile.stacktraces.length, 10_000);
+      assert.ok(profile.droppedSamples! > 0);
+      assert.ok((await countStackWalks(spin)) > 0);
+    });
+
+    it('decides trace filtering when the sample is captured', (t) => {
       const handle = start({ onlyFilteredStacktraces: true });
-      extension.addTraceIdFilter(handle, firstSpan.traceId);
+      selectTrace(t, handle, firstSpan.traceId);
       manager.with(firstContext, function acceptedBeforeRemoval() {
         spin();
       });
@@ -387,8 +479,7 @@ describe(
     });
 
     it('drains collected samples and reuses stopped profiler handles', () => {
-      const name = 'context-sampling-restart';
-      const handle = start({ name });
+      const handle = start();
       manager.with(firstContext, function beforeFirstCollection() {
         spin();
       });
@@ -408,7 +499,7 @@ describe(
       assert.equal(extension.stop(handle), null);
       assert.equal(extension.collect(handle), null);
 
-      const restarted = start({ name, samplingIntervalMicroseconds: 2000 });
+      const restarted = start({ samplingIntervalMicroseconds: 2000 });
       assert.equal(restarted, handle);
       assert.equal(extension.startCpuProfiler(handle), false);
       manager.with(firstContext, function afterRestart() {
@@ -423,11 +514,10 @@ describe(
     });
 
     it('applies a running profiler interval change at collection', () => {
-      const name = 'context-sampling-reconfigure';
-      const handle = start({ name, samplingIntervalMicroseconds: 1000 });
+      const handle = start();
       assert.equal(
         extension.getOrCreateCpuProfiler({
-          name,
+          ...primary,
           samplingIntervalMicroseconds: 1_000_000,
         }),
         handle
@@ -452,13 +542,7 @@ describe(
         1_000_000
       );
 
-      assert.equal(
-        extension.getOrCreateCpuProfiler({
-          name,
-          samplingIntervalMicroseconds: 1000,
-        }),
-        handle
-      );
+      assert.equal(extension.getOrCreateCpuProfiler(primary), handle);
       assert.equal(extension.startCpuProfiler(handle), true);
       manager.with(secondContext, function updatedStoppedInterval() {
         spin();
@@ -469,15 +553,8 @@ describe(
     });
 
     it('wakes the requester for a shorter interval after an empty collection', () => {
-      const name = 'context-sampling-shorter-interval';
-      const handle = start({ name, samplingIntervalMicroseconds: 5_000_000 });
-      assert.equal(
-        extension.getOrCreateCpuProfiler({
-          name,
-          samplingIntervalMicroseconds: 1_000,
-        }),
-        handle
-      );
+      const handle = start({ samplingIntervalMicroseconds: 5_000_000 });
+      assert.equal(extension.getOrCreateCpuProfiler(primary), handle);
       const empty = extension.collect(handle)!;
       assert.equal(empty.samplingIntervalMicroseconds, 5_000_000);
       assert.equal(empty.stacktraces.length, 0);
@@ -517,7 +594,7 @@ describe(
         assert.throws(
           () =>
             extension.getOrCreateCpuProfiler({
-              name: 'invalid-context-sampling-interval',
+              ...primary,
               samplingIntervalMicroseconds,
             }),
           /interval|sampling/i

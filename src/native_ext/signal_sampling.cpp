@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "signal_sampling.h"
+#include "profiling_constants.h"
 #include "signal_context_reader.h"
 #include "signal_sampling_compat.h"
 #include "memory_profiling.h"
@@ -36,7 +37,6 @@ void Set(v8::Local<v8::Object> object, const char *key,
   Nan::DefineOwnProperty(object, String(key), value);
 }
 #if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
-constexpr size_t kMaxProfilers = 2; // Continuous profiling + snapshot profiling
 constexpr size_t kMaxTokens = 65536;
 constexpr uint32_t kMaxGeneration = 32767;
 constexpr int kMaxStackFrames = 128;

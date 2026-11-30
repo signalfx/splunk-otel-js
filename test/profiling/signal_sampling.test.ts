@@ -738,20 +738,6 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     runFixture('signal_sampling_inspector.ts');
   });
 
-  it('reserves two named handles across stops and restarts', () => {
-    const continuous = start();
-    const snapshot = start({ onlyFilteredStacktraces: true });
-    const third = { name: 'third', samplingIntervalMicroseconds: 1000 };
-    assert.notEqual(continuous, snapshot);
-    assert.throws(() => extension.start(third), /at most 2 named profilers/);
-
-    assert.ok(extension.stop(continuous));
-    assert.ok(extension.stop(snapshot));
-    assert.throws(() => extension.getOrCreateCpuProfiler(third), RangeError);
-    assert.equal(start(), continuous);
-    assert.equal(start({ onlyFilteredStacktraces: true }), snapshot);
-  });
-
   it('collects and stops concurrent profilers with different intervals independently', (t) => {
     const fast = start({ onlyFilteredStacktraces: true });
     selectTrace(t, fast, firstSpan.traceId);

@@ -34,6 +34,7 @@ import type {
 } from '../../src/profiling/types';
 
 const addon = require('../../src/native_ext');
+const filterLimitProfilerName = 'filter-limit';
 const storageFilterProfilerName = 'storage-filters';
 const nodeMajor = Number(process.versions.node.split('.')[0]);
 const v8Major = Number(process.versions.v8.split('.')[0]);
@@ -97,7 +98,7 @@ for (const [mode, backend, supported] of [
     (t) => {
       const extension: ProfilingExtension = backend;
       const options = {
-        name: 'filter-limit',
+        name: filterLimitProfilerName,
         samplingIntervalMicroseconds: 10_000,
         onlyFilteredStacktraces: true,
       };
@@ -171,6 +172,34 @@ for (const [mode, Manager, supported] of [
         if (value === undefined) delete process.env[variable];
         else process.env[variable] = value;
       }
+    });
+
+    it('reserves two named handles across stops and restarts', () => {
+      const options = {
+        name: filterLimitProfilerName,
+        samplingIntervalMicroseconds: 1_000,
+      };
+      const peer = {
+        ...options,
+        name: storageFilterProfilerName,
+        onlyFilteredStacktraces: true,
+      };
+      const third = { ...options, name: 'third' };
+      const firstHandle = extension.start(options);
+      handles.add(firstHandle);
+      const peerHandle = extension.getOrCreateCpuProfiler(peer);
+      handles.add(peerHandle);
+      assert.notEqual(firstHandle, peerHandle);
+      assert.equal(extension.getOrCreateCpuProfiler(options), firstHandle);
+      assert.throws(() => extension.start(options), /already running/);
+      assert.throws(() => extension.start(third), /at most 2 named profilers/);
+      assert.ok(extension.startCpuProfiler(peerHandle));
+
+      assert.ok(extension.stop(firstHandle));
+      assert.ok(extension.stop(peerHandle));
+      assert.throws(() => extension.getOrCreateCpuProfiler(third), RangeError);
+      assert.equal(extension.start(options), firstHandle);
+      assert.equal(extension.start(peer), peerHandle);
     });
 
     it('keeps distinct binary trace filters through growth, removal, and collection', () => {
@@ -304,7 +333,7 @@ for (const [mode, Manager, supported] of [
         };
         const context = trace.setSpanContext(ROOT_CONTEXT, expected);
         const handle = extension.start({
-          name: 'context-storage-unicode',
+          name: storageFilterProfilerName,
           samplingIntervalMicroseconds: 1000,
         });
         handles.add(handle);

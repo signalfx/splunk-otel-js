@@ -4,12 +4,14 @@
  */
 #include "context_sampling.h"
 #include "memory_profiling.h"
+#include "profiling_constants.h"
 #include "trace_id_set.h"
 #include "util/modp_numtoa.h"
 #include "util/platform.h"
 #include <nan.h>
 #include <node.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
@@ -66,9 +68,8 @@ struct Profiler {
 struct State {
   v8::Isolate *isolate = nullptr;
   v8::Global<v8::Object> storage;
-  Profiler **profilers = nullptr;
+  Profiler profilers[kMaxProfilers]{};
   size_t profilerCount = 0;
-  size_t profilerCapacity = 0;
   Sample *capture = nullptr;
   uv_thread_t thread;
   uv_mutex_t mutex;
@@ -129,6 +130,7 @@ void SetIndex(v8::Local<v8::Array> array, uint32_t index,
 #if NODE_MAJOR_VERSION >= 24
 constexpr size_t kMaxSamples = 10000;
 constexpr size_t kMaxSampleBytes = 16 * 1024 * 1024;
+constexpr size_t kMinSampleBytes = sizeof(Sample) + sizeof(Frame);
 constexpr int kMaxFrames = 128;
 constexpr size_t kMaxStringBytes = 1024;
 constexpr size_t kCaptureBytes =
@@ -220,30 +222,22 @@ bool AdvanceDeadlineIfDue(Profiler *profiler, int64_t timestamp) {
   return true;
 }
 
-void DropCapture(const Sample &sample) {
-  for (size_t i = 0; i < state.profilerCount; i++) {
-    auto *profiler = state.profilers[i];
-    if (AdvanceDeadlineIfDue(profiler, sample.timestamp) &&
-        AcceptsSample(profiler, sample)) {
-      profiler->droppedSamples++;
-    }
-  }
-}
-
 void Capture(v8::Isolate *isolate) {
-  if (state.collecting) {
+  if (state.collecting || !isolate->InContext() ||
+      isolate->IsExecutionTerminating()) {
     return;
   }
   const int64_t timestamp = HrTime();
-  bool needed = false;
+  Profiler *recipients[kMaxProfilers];
+  size_t dueCount = 0;
   for (size_t i = 0; i < state.profilerCount; i++) {
-    const auto *profiler = state.profilers[i];
-    if (profiler->running && timestamp >= profiler->nextSample) {
-      needed = true;
-      break;
+    auto *profiler = &state.profilers[i];
+    if (AdvanceDeadlineIfDue(profiler, timestamp) &&
+        (!profiler->activeFiltered || !TraceIdSet::IsEmpty(profiler->filters))) {
+      recipients[dueCount++] = profiler;
     }
   }
-  if (!needed || !isolate->InContext() || isolate->IsExecutionTerminating()) {
+  if (dueCount == 0) {
     return;
   }
 
@@ -265,6 +259,26 @@ void Capture(v8::Isolate *isolate) {
       }
     }
   }
+  if (errors.HasCaught()) {
+    return;
+  }
+  // Keep the profilers that can store this sample at the front of the list.
+  size_t recipientCount = 0;
+  for (size_t i = 0; i < dueCount; i++) {
+    auto *profiler = recipients[i];
+    if (!AcceptsSample(profiler, sample)) {
+      continue;
+    }
+    if (profiler->sampleCount >= kMaxSamples ||
+        kMaxSampleBytes - profiler->sampleBytes < kMinSampleBytes) {
+      profiler->droppedSamples++;
+      continue;
+    }
+    recipients[recipientCount++] = profiler;
+  }
+  if (recipientCount == 0) {
+    return;
+  }
   // These APIs capture the current synchronous JS stack without executing JS.
   // Do not enable async stack expansion: it would add suspended work.
   auto stack = v8::StackTrace::CurrentStackTrace(isolate, kMaxFrames,
@@ -281,7 +295,9 @@ void Capture(v8::Isolate *isolate) {
     // scratch block is shared by all profilers and allocated only on first use.
     state.capture = static_cast<Sample *>(malloc(kCaptureBytes));
     if (!state.capture) {
-      DropCapture(sample);
+      for (size_t i = 0; i < recipientCount; i++) {
+        recipients[i]->droppedSamples++;
+      }
       return;
     }
   }
@@ -308,14 +324,9 @@ void Capture(v8::Isolate *isolate) {
     return;
   }
   capture->byteSize = cursor;
-  for (size_t i = 0; i < state.profilerCount; i++) {
-    auto *profiler = state.profilers[i];
-    if (!AdvanceDeadlineIfDue(profiler, timestamp) ||
-        !AcceptsSample(profiler, *capture)) {
-      continue;
-    }
-    if (profiler->sampleCount >= kMaxSamples ||
-        capture->byteSize > kMaxSampleBytes - profiler->sampleBytes) {
+  for (size_t i = 0; i < recipientCount; i++) {
+    auto *profiler = recipients[i];
+    if (capture->byteSize > kMaxSampleBytes - profiler->sampleBytes) {
       profiler->droppedSamples++;
       continue;
     }
@@ -375,9 +386,9 @@ void RequestSamples(void *) {
 void UpdateRequesterInterval() {
   uint64_t interval = 0;
   for (size_t i = 0; i < state.profilerCount; i++) {
-    const auto *profiler = state.profilers[i];
-    if (profiler->running) {
-      const auto candidate = static_cast<uint64_t>(profiler->activeInterval);
+    const auto &profiler = state.profilers[i];
+    if (profiler.running) {
+      const auto candidate = static_cast<uint64_t>(profiler.activeInterval);
       if (interval == 0 || candidate < interval) {
         interval = candidate;
       }
@@ -403,15 +414,12 @@ void Cleanup(void *) {
   }
   state.storage.Reset();
   for (size_t i = 0; i < state.profilerCount; i++) {
-    auto *profiler = state.profilers[i];
+    auto *profiler = &state.profilers[i];
     ClearSamples(profiler);
     TraceIdSet::Destroy(profiler->filters);
-    free(profiler);
+    *profiler = {};
   }
-  free(state.profilers);
-  state.profilers = nullptr;
   state.profilerCount = 0;
-  state.profilerCapacity = 0;
   free(state.capture);
   state.capture = nullptr;
   // Mutex/condition and State remain valid for any already queued interrupt.
@@ -429,8 +437,7 @@ NAN_METHOD(SetContextStorage) {
     return;
   }
   for (size_t i = 0; i < state.profilerCount; i++) {
-    const auto *profiler = state.profilers[i];
-    if (profiler->running) {
+    if (state.profilers[i].running) {
       Nan::ThrowError(
           "Context sampler: cannot replace context storage while profiling.");
       return;
@@ -519,67 +526,45 @@ Profiler *FindHandle(const Nan::FunctionCallbackInfo<v8::Value> &info) {
   }
   const int handle = info[0].As<v8::Int32>()->Value();
   return handle >= 0 && static_cast<size_t>(handle) < state.profilerCount
-             ? state.profilers[handle]
+             ? &state.profilers[handle]
              : nullptr;
 }
 
 int GetOrCreate(const Options &options, bool allowRunningUpdate) {
-  for (size_t i = 0; i < state.profilerCount; i++) {
-    auto *profiler = state.profilers[i];
-    if (profiler->nameLength == options.nameLength &&
-        memcmp(profiler->name, options.name, options.nameLength) == 0) {
-      if (profiler->running && !allowRunningUpdate) {
-        Nan::ThrowError("Context sampler: profiler already running.");
-        return -1;
-      }
-      // The current recording keeps its interval until collection.
-      profiler->interval = options.interval;
-      profiler->filtered = options.filtered;
-      return static_cast<int>(i);
+  size_t handle = 0;
+  for (; handle < state.profilerCount; handle++) {
+    const auto &profiler = state.profilers[handle];
+    if (profiler.nameLength == options.nameLength &&
+        memcmp(profiler.name, options.name, options.nameLength) == 0) {
+      break;
     }
   }
-  if (state.profilerCount >= INT32_MAX) {
-    Nan::ThrowRangeError("Context sampler: too many profiler handles.");
+  if (handle == kMaxProfilers) {
+    char message[96];
+    snprintf(message, sizeof(message),
+             "Context sampler supports at most %zu named profilers. Reuse an existing name.",
+             kMaxProfilers);
+    Nan::ThrowRangeError(message);
     return -1;
   }
-  if (state.profilerCount == state.profilerCapacity) {
-    size_t capacity = state.profilerCapacity == 0 ? 8 : state.profilerCapacity * 2;
-    if (capacity > INT32_MAX) {
-      capacity = INT32_MAX;
-    }
-    if (capacity > SIZE_MAX / sizeof(Profiler *)) {
-      Nan::ThrowError("Context sampler: unable to allocate profiler registry.");
+  auto &profiler = state.profilers[handle];
+  if (handle == state.profilerCount) {
+    profiler.filters = TraceIdSet::Create();
+    if (!profiler.filters) {
+      Nan::ThrowError("Context sampler: unable to allocate trace filters.");
       return -1;
     }
-    // tinystl::vector's reserve does not handle allocation failure. Keep this
-    // POD pointer array explicit so a failed growth leaves existing handles valid.
-    auto **profilers = static_cast<Profiler **>(
-        realloc(state.profilers, capacity * sizeof(Profiler *)));
-    if (!profilers) {
-      Nan::ThrowError("Context sampler: unable to allocate profiler registry.");
-      return -1;
-    }
-    state.profilers = profilers;
-    state.profilerCapacity = capacity;
-  }
-  auto *profiler = static_cast<Profiler *>(calloc(1, sizeof(Profiler)));
-  if (!profiler) {
-    Nan::ThrowError("Context sampler: unable to allocate profiler.");
+    memcpy(profiler.name, options.name, options.nameLength + 1);
+    profiler.nameLength = options.nameLength;
+    state.profilerCount++;
+  } else if (profiler.running && !allowRunningUpdate) {
+    Nan::ThrowError("Context sampler: profiler already running.");
     return -1;
   }
-  profiler->filters = TraceIdSet::Create();
-  if (!profiler->filters) {
-    free(profiler);
-    Nan::ThrowError("Context sampler: unable to allocate trace filters.");
-    return -1;
-  }
-  memcpy(profiler->name, options.name, options.nameLength + 1);
-  profiler->nameLength = options.nameLength;
-  profiler->interval = options.interval;
-  profiler->filtered = options.filtered;
-  const int handle = static_cast<int>(state.profilerCount);
-  state.profilers[state.profilerCount++] = profiler;
-  return handle;
+  // The current recording keeps its interval until collection.
+  profiler.interval = options.interval;
+  profiler.filtered = options.filtered;
+  return static_cast<int>(handle);
 }
 
 void ResetPeriod(Profiler *profiler) {
@@ -641,8 +626,7 @@ NAN_METHOD(StartProfiler) {
   if (handle < 0) {
     return;
   }
-  auto *profiler = state.profilers[handle];
-  if (Start(profiler)) {
+  if (Start(&state.profilers[handle])) {
     info.GetReturnValue().Set(handle);
   }
 }
