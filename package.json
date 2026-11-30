@@ -1,6 +1,6 @@
 {
   "name": "@splunk/otel",
-  "version": "4.12.0",
+  "version": "4.14.0",
   "description": "The Splunk distribution of OpenTelemetry Node Instrumentation provides a Node agent that automatically instruments your Node application to capture and report distributed traces to Splunk APM.",
   "keywords": [
     "apm",
@@ -53,6 +53,8 @@
     "compile:all": "npm run compile && npm run compile:workspaces",
     "compile:jsonschema-to-typescript": "npm run -w @splunk/jsonschema-to-typescript compile",
     "gen-metadata": "node scripts/generate-metadata-yaml.js",
+    "package:cloudfoundry": "node scripts/package-cloudfoundry.mjs",
+    "test:cloudfoundry": "node --test test/cloudfoundry/*.test.mjs",
     "prepare-release-artifact": "node scripts/prepare-release-artifact.mjs",
     "install": "node-gyp-build-optional",
     "fmt:check": "oxfmt --check",
@@ -75,7 +77,7 @@
     "watch": "tsc --build --watch"
   },
   "dependencies": {
-    "@grpc/grpc-js": "^1.14.4",
+    "@grpc/grpc-js": "^1.14.6",
     "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/api-logs": "^0.222.0",
     "@opentelemetry/context-async-hooks": "2.11.0",
@@ -107,7 +109,6 @@
     "@opentelemetry/instrumentation-koa": "0.70.0",
     "@opentelemetry/instrumentation-lru-memoizer": "0.66.0",
     "@opentelemetry/instrumentation-memcached": "0.65.0",
-    "@opentelemetry/instrumentation-mongodb": "0.75.0",
     "@opentelemetry/instrumentation-mongoose": "0.68.0",
     "@opentelemetry/instrumentation-mysql": "0.68.0",
     "@opentelemetry/instrumentation-nestjs-core": "0.68.0",
@@ -138,10 +139,10 @@
     "@opentelemetry/sql-common": "^0.42.0",
     "@opentelemetry/winston-transport": "0.32.0",
     "@splunk/secureapp-agent": "^0.5.0",
-    "nan": "^2.28.0",
+    "nan": "^2.29.0",
     "node-gyp-build": "^4.8.4",
-    "protobufjs": "^8.7.2",
-    "yaml": "^2.9.0"
+    "protobufjs": "^8.8.1",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@elastic/elasticsearch": "^7.17.11",
@@ -149,15 +150,16 @@
     "@types/semver": "^7.8.0",
     "bunyan": "1.8.15",
     "cross-env": "^10.1.0",
+    "mongodb": "6.19.0",
     "mysql2": "^3.24.4",
     "neo4j-driver": "5.28.3",
     "nock": "^14.0.11",
-    "oxfmt": "0.64.0",
-    "oxlint": "1.79.0",
+    "oxfmt": "0.72.0",
+    "oxlint": "1.87.0",
     "pg": "^8.16.2",
     "pino": "^8.7.0",
     "prebuildify": "^6.0.1",
-    "protobufjs-cli": "2.6.2",
+    "protobufjs-cli": "2.7.1",
     "redis": "^3.1.2",
     "rxjs": "^7.8.2",
     "semver": "^7.8.5",
