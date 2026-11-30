@@ -51,14 +51,18 @@ function spin() {
   while (performance.now() < end) {}
 }
 
+function samplesIn(profile: CpuProfile, functionName: string) {
+  return profile.stacktraces.filter(({ stacktrace }) =>
+    stacktrace.some((frame) => frame[1] === functionName)
+  );
+}
+
 function assertSamples(
   profile: CpuProfile,
   functionName: string,
   expected?: SpanContext
 ) {
-  const samples = profile.stacktraces.filter(({ stacktrace }) =>
-    stacktrace.some((frame) => frame[1] === functionName)
-  );
+  const samples = samplesIn(profile, functionName);
   assert.ok(samples.length > 0, `No samples captured in ${functionName}`);
   for (const sample of samples) {
     assert.equal(
@@ -292,11 +296,23 @@ describe(
         fastProfile.stacktraces.length > slowProfile.stacktraces.length,
         'The 1 ms sampler should capture more samples than the 20 ms sampler'
       );
-      manager.with(secondContext, function remainingSampler() {
-        spin();
-      });
-      assertSamples(extension.stop(slow)!, 'remainingSampler', secondSpan);
+      // The runner may miss every tick in a single short work window.
+      const deadline = performance.now() + 1000;
+      let remainingProfile: CpuProfile | null;
+      do {
+        manager.with(secondContext, function remainingSampler() {
+          spin();
+        });
+        remainingProfile = extension.collect(slow);
+        assert.ok(remainingProfile);
+      } while (
+        samplesIn(remainingProfile, 'remainingSampler').length === 0 &&
+        performance.now() < deadline
+      );
+      assertSamples(remainingProfile, 'remainingSampler', secondSpan);
       assert.equal(extension.collect(fast), null);
+      assert.ok(extension.stop(slow));
+      assert.equal(extension.collect(slow), null);
     });
 
     it('decides trace filtering when the sample is captured', () => {

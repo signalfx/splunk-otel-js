@@ -198,21 +198,48 @@ for (const [mode, Manager, supported] of [
       handles.add(handle);
       // OTel accepts both cases; either spelling must select the same ID.
       for (const [index, entry] of selected.entries()) {
-        extension.addTraceIdFilter(
-          handle,
-          index % 2 === 0
-            ? entry.expected.traceId
-            : entry.expected.traceId.toUpperCase()
+        assert.ok(
+          extension.addTraceIdFilter(
+            handle,
+            index % 2 === 0
+              ? entry.expected.traceId
+              : entry.expected.traceId.toUpperCase()
+          )
         );
       }
 
-      const windows = selected.map((entry) =>
-        manager.with(entry.context, function acceptedTraceWork() {
-          const start = epochNs();
-          work();
-          return { start, end: epochNs(), expected: entry.expected };
-        })
+      // Measure each trace again if the sampler missed its work window.
+      const pending = new Set(selected);
+      const deadline = performance.now() + 5000;
+      do {
+        const windows = Array.from(pending, (entry) =>
+          manager.with(entry.context, function acceptedTraceWork() {
+            const start = epochNs();
+            work();
+            return { start, end: epochNs(), entry };
+          })
+        );
+        const profile = extension.collect(handle);
+        assert.ok(profile);
+        const accepted = matching(profile, 'acceptedTraceWork');
+        for (const { start, end, entry } of windows) {
+          const samples = accepted.filter((sample) => {
+            const timestamp = BigInt(sample.timestamp);
+            return (
+              timestamp > start + BigInt(1_000_000) &&
+              timestamp < end - BigInt(1_000_000)
+            );
+          });
+          for (const sample of samples) assertIds(sample, entry.expected);
+          if (samples.length > 0) pending.delete(entry);
+        }
+      } while (pending.size > 0 && performance.now() < deadline);
+      assert.equal(
+        pending.size,
+        0,
+        `No interior samples for ${Array.from(pending, ({ expected }) => expected.traceId).join(', ')}`
       );
+
       const removed = [selected[0], selected[20], selected[39]];
       for (const entry of removed)
         extension.removeTraceIdFilter(handle, entry.expected.traceId);
@@ -229,28 +256,14 @@ for (const [mode, Manager, supported] of [
         work();
       });
 
-      const first = extension.collect(handle)!;
-      assert.ok(first);
-      const accepted = matching(first, 'acceptedTraceWork');
-      for (const window of windows) {
-        const samples = accepted.filter((sample) => {
-          const timestamp = BigInt(sample.timestamp);
-          return (
-            timestamp > window.start + BigInt(1_000_000) &&
-            timestamp < window.end - BigInt(1_000_000)
-          );
-        });
-        assert.ok(
-          samples.length,
-          `No interior samples for ${window.expected.traceId}; total accepted=${accepted.length}`
-        );
-        for (const sample of samples) assertIds(sample, window.expected);
-      }
-      const surviving = matching(first, 'survivingTraceWork');
+      const afterRemoval = extension.collect(handle);
+      assert.ok(afterRemoval);
+      assert.equal(matching(afterRemoval, 'acceptedTraceWork').length, 0);
+      const surviving = matching(afterRemoval, 'survivingTraceWork');
       assert.ok(surviving.length);
       for (const sample of surviving) assertIds(sample, survivor.expected);
-      assert.equal(matching(first, 'removedTraceWork').length, 0);
-      assert.equal(matching(first, 'excludedTraceWork').length, 0);
+      assert.equal(matching(afterRemoval, 'removedTraceWork').length, 0);
+      assert.equal(matching(afterRemoval, 'excludedTraceWork').length, 0);
 
       const readded = removed[0];
       extension.addTraceIdFilter(handle, readded.expected.traceId);
