@@ -61,13 +61,12 @@ function work(duration = 25) {
   while (performance.now() < end) {}
 }
 
-function epochNs() {
-  return BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
-}
-
-function matching(profile: CpuProfile, name: string) {
+function matching(profile: CpuProfile, name: string, filename?: string) {
   return profile.stacktraces.filter(({ stacktrace }) =>
-    stacktrace.some((frame) => frame[1] === name)
+    stacktrace.some(
+      ([file, fn]) =>
+        fn === name && (filename === undefined || file === filename)
+    )
   );
 }
 
@@ -189,7 +188,15 @@ for (const [mode, Manager, supported] of [
           context: trace.setSpanContext(ROOT_CONTEXT, expected),
         };
       });
-      const selected = entries.slice(0, 40);
+      const selected = entries.slice(0, 40).map((entry, index) => {
+        // Tag each workload in the stack so attribution is independent of clock skew.
+        const filename = `/virtual/profiling/accepted-trace-${index + 1}.js`;
+        const runWork: (work: () => void) => void = runInThisContext(
+          '(function acceptedTraceWork(work) { work(); })',
+          { filename }
+        );
+        return { ...entry, filename, runWork };
+      });
       const handle = extension.start({
         name: storageFilterProfilerName,
         samplingIntervalMicroseconds: 1000,
@@ -208,28 +215,21 @@ for (const [mode, Manager, supported] of [
         );
       }
 
-      // Measure each trace again if the sampler missed its work window.
+      // Measure each trace again if the sampler missed its workload.
       const pending = new Set(selected);
       const deadline = performance.now() + 5000;
       do {
-        const windows = Array.from(pending, (entry) =>
-          manager.with(entry.context, function acceptedTraceWork() {
-            const start = epochNs();
-            work();
-            return { start, end: epochNs(), entry };
-          })
-        );
+        for (const { context, runWork } of pending) {
+          manager.with(context, runWork, undefined, work);
+        }
         const profile = extension.collect(handle);
         assert.ok(profile);
-        const accepted = matching(profile, 'acceptedTraceWork');
-        for (const { start, end, entry } of windows) {
-          const samples = accepted.filter((sample) => {
-            const timestamp = BigInt(sample.timestamp);
-            return (
-              timestamp > start + BigInt(1_000_000) &&
-              timestamp < end - BigInt(1_000_000)
-            );
-          });
+        for (const entry of pending) {
+          const samples = matching(
+            profile,
+            'acceptedTraceWork',
+            entry.filename
+          );
           for (const sample of samples) assertIds(sample, entry.expected);
           if (samples.length > 0) pending.delete(entry);
         }
@@ -237,7 +237,7 @@ for (const [mode, Manager, supported] of [
       assert.equal(
         pending.size,
         0,
-        `No interior samples for ${Array.from(pending, ({ expected }) => expected.traceId).join(', ')}`
+        `No samples for ${Array.from(pending, ({ expected }) => expected.traceId).join(', ')}`
       );
 
       const removed = [selected[0], selected[20], selected[39]];

@@ -127,8 +127,7 @@ describe(
       }
     });
 
-    it('captures the executing span after awaits and timers in interleaved requests', async () => {
-      const handle = start();
+    async function runInterleavedRequests() {
       const first = manager.with(firstContext, async () => {
         (function firstBeforeAwait() {
           spin();
@@ -166,23 +165,39 @@ describe(
       (function outsideRequests() {
         spin();
       })();
+    }
 
-      const profile = extension.stop(handle)!;
-      assert.ok(profile);
-      for (const name of [
-        'firstBeforeAwait',
-        'firstAfterAwait',
-        'firstTimerCallback',
-        'firstAfterTimer',
-      ])
-        assertSamples(profile, name, firstSpan);
-      for (const name of [
-        'secondBeforeAwait',
-        'secondAfterAwait',
-        'secondAfterImmediate',
-      ])
-        assertSamples(profile, name, secondSpan);
-      assertSamples(profile, 'outsideRequests');
+    it('captures the executing span after awaits and timers in interleaved requests', async () => {
+      const handle = start();
+      const expected = {
+        firstBeforeAwait: firstSpan,
+        firstAfterAwait: firstSpan,
+        firstTimerCallback: firstSpan,
+        firstAfterTimer: firstSpan,
+        secondBeforeAwait: secondSpan,
+        secondAfterAwait: secondSpan,
+        secondAfterImmediate: secondSpan,
+        outsideRequests: undefined,
+      };
+      const pending = new Set(Object.keys(expected));
+      const deadline = performance.now() + 5000;
+      // Repeat both requests together if a phase runs without a sample.
+      do {
+        await runInterleavedRequests();
+        const profile = extension.collect(handle);
+        assert.ok(profile);
+        for (const [name, span] of Object.entries(expected)) {
+          if (samplesIn(profile, name).length === 0) continue;
+          assertSamples(profile, name, span);
+          pending.delete(name);
+        }
+      } while (pending.size > 0 && performance.now() < deadline);
+      assert.equal(
+        pending.size,
+        0,
+        `No samples captured in ${Array.from(pending).join(', ')}`
+      );
+      assert.ok(extension.stop(handle));
     });
 
     it('restores nested spans, explicit root scopes, and throwing scopes', () => {
