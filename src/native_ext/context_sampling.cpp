@@ -23,11 +23,6 @@ namespace {
 // an API interrupt on the isolate thread, where allocation is permitted but
 // executing JavaScript is not. In particular, do not use Map::Get here: it
 // calls a JavaScript builtin. Node owns CPED; we only read its ALS frame.
-constexpr size_t kMaxSamples = 10000;
-constexpr size_t kMaxSampleBytes = 16 * 1024 * 1024;
-constexpr int kMaxFrames = 128;
-constexpr size_t kMaxStringBytes = 1024;
-
 struct Frame {
   uint32_t fileOffset;
   uint32_t fileLength;
@@ -48,9 +43,6 @@ struct Sample {
   uint32_t frameCount;
   bool hasContext;
 };
-
-constexpr size_t kCaptureBytes =
-    sizeof(Sample) + kMaxFrames * (sizeof(Frame) + 2 * kMaxStringBytes);
 
 struct Profiler {
   char name[64];
@@ -135,6 +127,13 @@ void SetIndex(v8::Local<v8::Array> array, uint32_t index,
 }
 
 #if NODE_MAJOR_VERSION >= 24
+constexpr size_t kMaxSamples = 10000;
+constexpr size_t kMaxSampleBytes = 16 * 1024 * 1024;
+constexpr int kMaxFrames = 128;
+constexpr size_t kMaxStringBytes = 1024;
+constexpr size_t kCaptureBytes =
+    sizeof(Sample) + kMaxFrames * (sizeof(Frame) + 2 * kMaxStringBytes);
+
 struct StorageLookup {
   v8::Isolate *isolate;
   v8::Local<v8::Object> key;

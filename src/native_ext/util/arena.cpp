@@ -60,6 +60,16 @@ void PagedArenaInit(PagedArena* arena, size_t pageSize) {
   arena->pageSize = pageSize;
 }
 
+void PagedArenaDestroy(PagedArena* arena) {
+  ArenaNode* node = arena->head;
+  while (node) {
+    ArenaNode* next = node->next;
+    free(node);
+    node = next;
+  }
+  *arena = {};
+}
+
 void* SPLK_ASSUME_ALIGNED(16) PagedArenaAlloc(PagedArena* arena, size_t size) {
   ArenaNode* node = arena->current;
   void* mem = MemArenaAlloc(&node->arena, size);

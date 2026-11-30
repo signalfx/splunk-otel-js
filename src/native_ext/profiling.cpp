@@ -378,7 +378,7 @@ Profiling *SetupProfiling(const ProfilingOptions *options,
   }
 
   ProfilingInit(profiling, options->name, options->name_length);
-  if (profiling->arena.nodes && profiling->spanActivations &&
+  if (profiling->arena.head && profiling->spanActivations &&
       profiling->traceIdFilter) {
     profiling->activationPeriod = NewActivationPeriod(profiling);
   }
@@ -387,7 +387,7 @@ Profiling *SetupProfiling(const ProfilingOptions *options,
     globals.profilers.pop_back();
     TraceIdSet::Destroy(profiling->traceIdFilter);
     kh_destroy(ActivationStack, profiling->spanActivations);
-    free(profiling->arena.nodes);
+    PagedArenaDestroy(&profiling->arena);
     free(profiling);
     return nullptr;
   }
