@@ -36,6 +36,7 @@
     "lib/**/*.d.ts",
     "doc",
     "LICENSE",
+    "NOTICE",
     "README.md"
   ],
   "main": "lib/index.js",

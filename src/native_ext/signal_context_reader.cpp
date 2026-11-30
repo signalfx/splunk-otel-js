@@ -1,0 +1,331 @@
+/*
+ * Copyright Splunk Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "signal_context_reader.h"
+#include "signal_sampling_compat.h"
+#include <stddef.h>
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+#include <ucontext.h>
+#endif
+
+namespace Splunk {
+namespace SignalContextReader {
+namespace {
+
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+
+using Address = v8::internal::Address;
+using Internals = v8::internal::Internals;
+using ValueHelper = v8::internal::ValueHelper;
+
+static_assert(sizeof(void *) == 8 && sizeof(Address) == 8,
+              "Signal reader requires 64-bit pointers and slots");
+static_assert(V8_TARGET_LITTLE_ENDIAN,
+              "Signal reader requires a little-endian V8 build");
+static_assert(Internals::kJSObjectHeaderSize == 3 * sizeof(Address),
+              "Signal reader requires a three-slot JSObject header");
+static_assert(Internals::kFixedArrayHeaderSize == 2 * sizeof(Address),
+              "Signal reader requires a two-slot FixedArray header");
+static_assert(v8::internal::kSmiValueSize == 32,
+              "Signal reader requires 32-bit Smis in 64-bit slots");
+
+// Layout from V8's js-collection.tq and ordered-hash-table.h in Node 24.15.0,
+// 25.0.0, 25.9.0, and 26.0.0. The addon headers omit ORDERED_HASH_MAP_TYPE,
+// so the test checks its value against V8's --trace-gc-object-stats output.
+constexpr int kOrderedHashMapInstanceType = 212;
+constexpr size_t kMapTableSlot = 3;
+constexpr size_t kArrayLengthSlot = 1;
+constexpr size_t kElementCountSlot = 2;
+constexpr size_t kDeletedCountSlot = 3;
+constexpr size_t kBucketCountSlot = 4;
+constexpr size_t kBucketTableSlot = 5;
+constexpr int kTableMetadataSlots = 3; // live, deleted, and bucket counts
+constexpr int kEntrySlots = 3;
+constexpr int kMaxBuckets = 65536;
+constexpr int kMaxChainSteps = 512;
+
+v8::Isolate *registeredIsolate = nullptr;
+v8::Global<v8::Object> registeredStorage;
+int storageHash = 0;
+int mapInstanceType = -1;
+uint32_t initialized = 0;
+
+Address Slot(Address object, size_t slot) noexcept {
+  // Strip the heap tag and read the aligned slot once.
+  return reinterpret_cast<const volatile Address *>(
+      object - v8::internal::kHeapObjectTag)[slot];
+}
+
+bool IsPowerOfTwo(int value) noexcept {
+  return value > 0 && (value & (value - 1)) == 0;
+}
+
+// Requires a positive power-of-two bucket count.
+int HashToBucket(int hash, int bucketCount) noexcept {
+  return hash & (bucketCount - 1);
+}
+
+bool IsSmi(Address value) noexcept {
+  // In this layout, the signed Smi value occupies the high 32 bits.
+  return (value & UINT32_MAX) == 0;
+}
+
+bool IsHeapPointer(Address value) noexcept {
+  return Internals::HasHeapObjectTag(value) &&
+         ((value - v8::internal::kHeapObjectTag) & (sizeof(Address) - 1)) == 0;
+}
+
+Address CurrentAsyncContextFrameAddress() noexcept {
+  auto *slot = reinterpret_cast<const volatile Address *>(
+      reinterpret_cast<uintptr_t>(registeredIsolate) +
+      Internals::kContinuationPreservedEmbedderDataOffset);
+  return *slot;
+}
+
+Address StorageAddress() noexcept {
+  // GC updates the persistent handle when storage moves. Reading its slot
+  // avoids creating a Local handle in SIGPROF.
+  return ValueHelper::ValueAsAddress(
+      ValueHelper::HandleAsValue(registeredStorage));
+}
+
+v8::Local<v8::Value> CurrentAsyncContextFrameHandle(v8::Isolate *isolate) {
+#if NODE_MAJOR_VERSION == 25 || NODE_MAJOR_VERSION == 26
+  // The V2 API can return embedder data other than a JavaScript value.
+  auto data = isolate->GetContinuationPreservedEmbedderDataV2();
+  if (data.IsEmpty() || !data->IsValue()) {
+    return {};
+  }
+  return data.As<v8::Value>();
+#else
+  return isolate->GetContinuationPreservedEmbedderData();
+#endif
+}
+
+// Read frame.get(storage) directly because Map::Get enters a V8 builtin.
+//
+//   JSMap[3] --> OrderedHashMap slots
+//                0            object shape
+//                1            array length, excluding slots 0 and 1
+//                2, 3, 4      live count, deleted count, bucket count B
+//                5 + b        head of bucket b
+//                5 + B + 3*i  entry i [ALS key, value, next index]
+//
+//   storageHash & (B - 1) --> bucket head --> entry --> next entry --> -1
+//
+// Capacity is 2*B entries. Bucket heads and links are Smi entry indices.
+uint32_t Lookup(Address frame, Address storage) noexcept {
+  if (!IsHeapPointer(frame) ||
+      Internals::GetInstanceType(frame) != mapInstanceType) {
+    return 0;
+  }
+
+  const Address table = Slot(frame, kMapTableSlot);
+  if (!IsHeapPointer(table) ||
+      Internals::GetInstanceType(table) != kOrderedHashMapInstanceType) {
+    return 0;
+  }
+
+  const Address lengthSlot = Slot(table, kArrayLengthSlot);
+  if (!IsSmi(lengthSlot)) {
+    return 0;
+  }
+  const int length = Internals::SmiValue(lengthSlot);
+  if (length < kTableMetadataSlots) {
+    return 0;
+  }
+
+  const Address elementsSlot = Slot(table, kElementCountSlot);
+  const Address deletedSlot = Slot(table, kDeletedCountSlot);
+  const Address bucketsSlot = Slot(table, kBucketCountSlot);
+
+  if (!IsSmi(elementsSlot) || !IsSmi(deletedSlot) || !IsSmi(bucketsSlot)) {
+    // An obsolete table stores its replacement in the live-count slot.
+    return 0;
+  }
+
+  const int elements = Internals::SmiValue(elementsSlot);
+  const int deleted = Internals::SmiValue(deletedSlot);
+  const int buckets = Internals::SmiValue(bucketsSlot);
+
+  if (!IsPowerOfTwo(buckets) || buckets > kMaxBuckets) {
+    return 0;
+  }
+
+  if (elements < 0 || deleted < 0) {
+    return 0;
+  }
+
+  const int capacity = buckets * 2;
+  if (elements > capacity || deleted > capacity - elements) {
+    return 0;
+  }
+
+  const int expectedLength =
+      kTableMetadataSlots + buckets + kEntrySlots * capacity;
+  if (length != expectedLength) {
+    return 0;
+  }
+
+  const int entries = elements + deleted;
+  const int bucket = HashToBucket(storageHash, buckets);
+  Address entrySlot = Slot(table, kBucketTableSlot + bucket);
+
+  for (int step = 0; step < kMaxChainSteps; ++step) {
+    if (!IsSmi(entrySlot)) {
+      return 0;
+    }
+
+    const int entry = Internals::SmiValue(entrySlot);
+    if (entry < 0 || entry >= entries) {
+      return 0;
+    }
+
+    const size_t offset =
+        kBucketTableSlot + buckets + static_cast<size_t>(entry) * kEntrySlots;
+
+    if (Slot(table, offset) == storage) {
+      const Address value = Slot(table, offset + 1);
+
+      if (!IsSmi(value)) {
+        return 0;
+      }
+
+      const int token = Internals::SmiValue(value);
+      return token > 0 ? static_cast<uint32_t>(token) : 0;
+    }
+
+    entrySlot = Slot(table, offset + 2);
+  }
+
+  return 0;
+}
+
+uint32_t CurrentToken() noexcept {
+  return Lookup(CurrentAsyncContextFrameAddress(), StorageAddress());
+}
+#endif
+
+bool Fail(const char **error, const char *message) {
+  if (error != nullptr) {
+    *error = message;
+  }
+  return false;
+}
+} // namespace
+
+bool IsSupported() noexcept { return SPLUNK_SIGNAL_SAMPLING_SUPPORTED; }
+
+bool IsInitialized() noexcept {
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+  return __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0;
+#else
+  return false;
+#endif
+}
+
+bool Initialize(v8::Isolate *isolate, v8::Local<v8::Object> storage,
+                const char **error) {
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+  if (IsInitialized()) {
+    return Fail(error, "Signal sampling already has a registered context storage");
+  }
+
+  if (!isolate->InContext()) {
+    return Fail(error, "Signal sampling requires an active Node ALS frame");
+  }
+
+  auto frame = CurrentAsyncContextFrameHandle(isolate);
+  if (frame.IsEmpty() || !frame->IsMap()) {
+    return Fail(error, "Signal sampling requires Node AsyncContextFrame propagation");
+  }
+
+  v8::Local<v8::Value> token;
+  if (!frame.As<v8::Map>()->Get(isolate->GetCurrentContext(), storage).ToLocal(&token) ||
+      !token->IsInt32() || token.As<v8::Int32>()->Value() <= 0) {
+    return Fail(error, "Signal context reader init: sentinel not found");
+  }
+
+  const uint32_t expectedToken = token.As<v8::Int32>()->Value();
+
+  storageHash = storage->GetIdentityHash();
+  registeredStorage.Reset(isolate, storage);
+  registeredIsolate = isolate;
+
+  const Address frameAddress = ValueHelper::ValueAsAddress(*frame);
+  mapInstanceType = Internals::GetInstanceType(frameAddress);
+  if (CurrentAsyncContextFrameAddress() != frameAddress ||
+      Lookup(frameAddress, StorageAddress()) != expectedToken) {
+    Reset();
+    return Fail(error, "V8 ALS layout validation failed for signal sampling");
+  }
+  __atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
+  return true;
+#else
+  return Fail(error, "Signal sampling not supported on this platform.");
+#endif
+}
+
+bool OwnsRegisteredIsolate() noexcept {
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+  // A native callback can exit this isolate or release its lock. V8's own
+  // sampler also checks private thread state during archiving and restoration.
+  return IsInitialized() && registeredIsolate->IsCurrent() &&
+         v8::Locker::IsLocked(registeredIsolate);
+#else
+  return false;
+#endif
+}
+
+uint32_t ReadAtGCStart() noexcept {
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+  return OwnsRegisteredIsolate() ? CurrentToken() : 0;
+#else
+  return 0;
+#endif
+}
+
+uint32_t ReadSignalSafe(const void *signalContext) noexcept {
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+  if (!OwnsRegisteredIsolate()) return 0;
+  const auto &machine =
+      static_cast<const ucontext_t *>(signalContext)->uc_mcontext;
+  v8::RegisterState registers;
+#if defined(__x86_64__)
+  registers.pc = reinterpret_cast<void *>(machine.gregs[REG_RIP]);
+  registers.sp = reinterpret_cast<void *>(machine.gregs[REG_RSP]);
+  registers.fp = reinterpret_cast<void *>(machine.gregs[REG_RBP]);
+#elif defined(__aarch64__)
+  registers.pc = reinterpret_cast<void *>(machine.pc);
+  registers.sp = reinterpret_cast<void *>(machine.sp);
+  registers.fp = reinterpret_cast<void *>(machine.regs[29]);
+  registers.lr = reinterpret_cast<void *>(machine.regs[30]);
+#else
+#error "Missing SIGPROF register mapping for this architecture"
+#endif
+
+  // Nested GC can bypass our callbacks. On the supported V8 builds, a GC in
+  // progress yields zero frames, so require a frame before reading the heap.
+  void *frame;
+  v8::SampleInfo sample{};
+  registeredIsolate->GetStackSample(registers, &frame, 1, &sample);
+  if (sample.frames_count == 0) return 0;
+
+  __atomic_signal_fence(__ATOMIC_ACQUIRE);
+  return CurrentToken();
+#else
+  return 0;
+#endif
+}
+
+void Reset() {
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
+  __atomic_store_n(&initialized, 0, __ATOMIC_RELEASE);
+  registeredStorage.Reset();
+  registeredIsolate = nullptr;
+#endif
+}
+
+} // namespace SignalContextReader
+} // namespace Splunk

@@ -33,7 +33,7 @@ it('logs an error when the profiling native extension is unavailable', () => {
   const missingNativeExtension = new NativeModule(nativeExtensionPath);
   missingNativeExtension.filename = nativeExtensionPath;
   missingNativeExtension.loaded = true;
-  Object.defineProperty(missingNativeExtension.exports, 'profiling', {
+  Object.defineProperty(missingNativeExtension, 'exports', {
     get() {
       throw missingExtensionError;
     },

@@ -102,7 +102,11 @@ describe('ProfilingController', () => {
           memoryProfilingEnabled: options.memoryProfilingEnabled,
           stop,
         });
-        return { started: true, stop };
+        return {
+          started: true,
+          memoryStarted: options.memoryProfilingEnabled,
+          stop,
+        };
       }
     );
 
@@ -251,6 +255,7 @@ describe('ProfilingController', () => {
       // produces no profiles (parity with the callgraphs path).
       mock.method(profilingIndex, 'startProfiling', () => ({
         started: false,
+        memoryStarted: false,
         stop: mock.fn(async () => {}),
       }));
 
@@ -259,8 +264,43 @@ describe('ProfilingController', () => {
 
       await assert.rejects(
         () => controller.applyRemoteConfiguration(remoteConfig({ cpu: true })),
-        /profiling extension is unavailable/
+        /CPU profiling could not be started/
       );
+    });
+
+    it('retries the same config after deferred exporter initialization stops the profiler', async () => {
+      const first = {
+        started: true,
+        memoryStarted: false,
+        stop: mock.fn(async () => {}),
+      };
+      const start = mock.method(profilingIndex, 'startProfiling', () => first);
+      const controller = new ProfilingController(BASE_OPTIONS);
+      controller.startInitial(true);
+      first.started = false;
+      start.mock.mockImplementation(() => ({ ...first, started: true }));
+      await controller.applyRemoteConfiguration(remoteConfig({ cpu: true }));
+      assert.equal(start.mock.callCount(), 2);
+      assert.equal(first.stop.mock.callCount(), 0);
+    });
+
+    it('reports a failed memory enable while the CPU profiler stays active', async () => {
+      const stop = mock.fn(async () => {});
+      mock.method(profilingIndex, 'startProfiling', () => ({
+        started: true,
+        memoryStarted: false,
+        stop,
+      }));
+      const controller = new ProfilingController(BASE_OPTIONS);
+      await assert.rejects(
+        controller.applyRemoteConfiguration(
+          remoteConfig({ cpu: true, memory: true })
+        ),
+        /memory profiling could not be started/
+      );
+      assert.equal(stop.mock.callCount(), 0);
+      await controller.stopAll();
+      assert.equal(stop.mock.callCount(), 1);
     });
 
     it('rejects memory profiling without the cpu profiler', async () => {

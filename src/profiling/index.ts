@@ -15,6 +15,7 @@
  */
 
 import { context, diag } from '@opentelemetry/api';
+import type { ContextManager } from '@opentelemetry/api';
 import { Resource, resourceFromAttributes } from '@opentelemetry/resources';
 import {
   defaultServiceName,
@@ -32,7 +33,10 @@ import {
   recordHeapProfilerMetrics,
 } from '../metrics/debug_metrics';
 import { getDetectedResource } from '../resource';
-import { recordEffectiveState } from '../opamp/effective-state';
+import {
+  getEffectiveState,
+  recordEffectiveState,
+} from '../opamp/effective-state';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import type {
   HeapProfile,
@@ -42,9 +46,13 @@ import type {
   NativeProfilingOptions,
   ProfilingOptions,
   StartProfilingOptions,
+  ContextSamplingExtension,
+  SignalSamplingExtension,
 } from './types';
-import { ProfilingContextManager } from './ProfilingContextManager';
+import { V8InterruptProfilingContextManager } from './V8InterruptProfilingContextManager';
+import { SigprofProfilingContextManager } from './SigprofProfilingContextManager';
 import { OtlpHttpProfilingExporter } from './OtlpHttpProfilingExporter';
+import { logProfilingError, logProfilingWarning } from './diagnostics';
 import { isTracingContextManagerEnabled } from '../tracing';
 
 export type { StartProfilingOptions, ProfilingOptions };
@@ -93,7 +101,6 @@ export function defaultExporterFactory(
   const exporters: ProfilingExporter[] = [
     new OtlpHttpProfilingExporter({
       endpoint,
-      callstackInterval: options.callstackInterval,
       resource: options.resource,
       instrumentationSource: 'continuous',
     }),
@@ -102,100 +109,191 @@ export function defaultExporterFactory(
   return exporters;
 }
 
-let profilingContextManagerEnabled = false;
+type SamplingMode = 'compatibility' | 'v8_interrupt' | 'signal';
+let installedSamplingMode: SamplingMode | undefined;
 
 export function isProfilingContextManagerSet(): boolean {
-  return profilingContextManagerEnabled;
+  return installedSamplingMode !== undefined;
 }
 
-export function ensureProfilingContextManager() {
-  if (profilingContextManagerEnabled === true) {
-    return;
+export function ensureProfilingContextManager(
+  backend = loadSamplingBackend()
+): ProfilingExtension | undefined {
+  if (!backend) return undefined;
+  const { mode, extension } = backend;
+  if (installedSamplingMode === mode) return extension;
+
+  if (isTracingContextManagerEnabled()) {
+    logProfilingError(
+      `${mode} sampling must be started before tracing. Start both together with start().`
+    );
+    return undefined;
   }
 
-  const contextManager = new ProfilingContextManager();
-  contextManager.enable();
-  context.setGlobalContextManager(contextManager);
-  profilingContextManagerEnabled = true;
+  let manager: ContextManager | undefined;
+  try {
+    // Load the vendored async_hooks manager only in compatibility mode.
+    if (mode === 'signal') {
+      manager = new SigprofProfilingContextManager(
+        extension as SignalSamplingExtension
+      );
+    } else if (mode === 'v8_interrupt') {
+      manager = new V8InterruptProfilingContextManager(
+        extension as ContextSamplingExtension
+      );
+    } else {
+      const { SpanActivationRecordingContextManager } =
+        require('./compatibility/SpanActivationRecordingContextManager') as typeof import('./compatibility/SpanActivationRecordingContextManager');
+      manager = new SpanActivationRecordingContextManager(extension);
+    }
+    if (context.setGlobalContextManager(manager.enable())) {
+      installedSamplingMode = mode;
+      return extension;
+    }
+    logProfilingError(
+      `${mode} sampling requires its context manager to be registered before tracing or another global context manager.`
+    );
+  } catch (error) {
+    logProfilingError(`Unable to install the ${mode} context manager.`, error);
+  }
+  try {
+    manager?.disable();
+  } catch (error) {
+    logProfilingError(
+      `Unable to disable the unregistered ${mode} context manager.`,
+      error
+    );
+  }
+  return undefined;
 }
 
-export function startProfiling(options: ProfilingOptions) {
-  const extension = loadExtension();
-
-  if (extension === undefined) {
-    // Profiling was requested but the native extension is unavailable, so
-    // neither the CPU nor the memory profiler actually started. Report both as
-    // disabled — memory profiling cannot run without the extension, so it must
-    // not fall back to the configured value.
+function profilingUnavailable() {
+  // A rejected second start can share the name of a running native profiler.
+  if (!getEffectiveState().profilerEnabled) {
     recordEffectiveState({
       profilerEnabled: false,
       memoryProfilerEnabled: false,
     });
-    return {
-      // started:false lets the runtime controller distinguish "requested but
-      // the native extension was unavailable" from a real start, so a remote
-      // cpu_profiler enable can report FAILED instead of a silent APPLIED.
-      started: false,
-      stop: async () => {},
-    };
   }
+  return { started: false, memoryStarted: false, stop: async () => {} };
+}
 
-  recordEffectiveState({
-    profilerEnabled: true,
-    callStackInterval: options.callstackInterval,
-    memoryProfilerEnabled: options.memoryProfilingEnabled,
-  });
+export function startProfiling(options: ProfilingOptions) {
+  const backend = loadSamplingBackend();
+  if (!backend) return profilingUnavailable();
+  const { mode, extension } = backend;
 
-  if (isTracingContextManagerEnabled()) {
-    diag.warn(
-      `Splunk profiling: unable to set up context manager due to tracing's context manager being active. Traces won't be correlated to profiling data. Please start profiling before tracing.`
+  if (mode === 'compatibility' && isTracingContextManagerEnabled()) {
+    logProfilingWarning(
+      'Tracing already owns the context manager. Compatibility profiling will collect stacks without span IDs. Start profiling and tracing together for trace correlation.'
     );
-  } else if (!profilingContextManagerEnabled) {
-    ensureProfilingContextManager();
+  } else if (!ensureProfilingContextManager(backend)) {
+    return profilingUnavailable();
   }
 
   const samplingIntervalMicroseconds = options.callstackInterval * 1_000;
   const startOptions = {
     name: 'splunk-otel-js-profiler',
     samplingIntervalMicroseconds,
+    collectionIntervalMs: options.collectionDuration,
     maxSampleCutoffDelayMicroseconds: samplingIntervalMicroseconds / 2,
     recordDebugInfo: false,
   };
 
-  const handle = extStartProfiling(extension, startOptions);
+  let handle: number;
+  try {
+    handle = extStartProfiling(extension, startOptions);
+  } catch (error) {
+    logProfilingError(`Unable to start the ${mode} CPU profiler.`, error);
+    return profilingUnavailable();
+  }
+  if (!Number.isInteger(handle) || handle < 0) {
+    logProfilingError(`The ${mode} CPU profiler returned an invalid handle.`);
+    return profilingUnavailable();
+  }
 
-  let cpuSamplesCollectInterval: NodeJS.Timeout;
-  let memSamplesCollectInterval: NodeJS.Timeout;
+  let memoryStarted = false;
+  if (options.memoryProfilingEnabled) {
+    try {
+      extStartMemoryProfiling(extension, options.memoryProfilingOptions);
+      memoryStarted = true;
+    } catch (error) {
+      logProfilingError('Unable to start memory profiling.', error);
+    }
+  }
+  recordEffectiveState({
+    profilerEnabled: true,
+    callStackInterval: options.callstackInterval,
+    memoryProfilerEnabled: memoryStarted,
+  });
+
+  let running = true;
+  let cpuSamplesCollectInterval: NodeJS.Timeout | undefined;
+  let memSamplesCollectInterval: NodeJS.Timeout | undefined;
   let exporters: ProfilingExporter[] = [];
 
-  // Tracing needs to be started after profiling, setting up the profiling exporter
-  // causes @grpc/grpc-js to be loaded, but to avoid any loads before tracing's setup
-  // has finished, load it next event loop.
-  setImmediate(() => {
-    exporters = options.exporterFactory(options);
-    cpuSamplesCollectInterval = setInterval(async () => {
-      const cpuProfile = extCollectCpuProfile(handle, extension);
+  async function stop() {
+    if (!running) return;
+    running = false;
+    clearImmediate(setup);
+    clearInterval(cpuSamplesCollectInterval);
+    clearInterval(memSamplesCollectInterval);
+    recordEffectiveState({
+      profilerEnabled: false,
+      memoryProfilerEnabled: false,
+    });
+    if (memoryStarted) {
+      try {
+        extStopMemoryProfiling(extension);
+      } catch (error) {
+        logProfilingError('Unable to stop memory profiling.', error);
+      }
+    }
+    try {
+      const profile = extStopProfiling(handle, extension);
+      if (profile) await sendToExporters(exporters, (e) => e.send(profile));
+    } catch (error) {
+      logProfilingError('Unable to stop CPU profiling.', error);
+    }
+  }
 
-      if (cpuProfile) {
-        recordCpuProfilerMetrics(cpuProfile);
-        const sends = exporters.map((exporter) => exporter.send(cpuProfile));
-        await Promise.allSettled(sends);
+  // A custom exporter factory may load instrumented modules such as gRPC.
+  // Run it after tracing has had a chance to install its instrumentation.
+  const setup = setImmediate(() => {
+    try {
+      exporters = options.exporterFactory(options);
+    } catch (error) {
+      logProfilingError('Unable to initialize the profiling exporters.', error);
+      void stop();
+      return;
+    }
+    if (!running) return;
+    cpuSamplesCollectInterval = setInterval(async () => {
+      try {
+        const profile = extCollectCpuProfile(handle, extension);
+        if (profile) {
+          recordCpuProfilerMetrics(profile);
+          await sendToExporters(exporters, (e) => e.send(profile));
+        }
+      } catch (error) {
+        logProfilingError('Unable to collect the CPU profile.', error);
+        // Native collection can fail while restarting the next sampling window.
+        await stop();
       }
     }, options.collectionDuration);
 
     cpuSamplesCollectInterval.unref();
 
-    if (options.memoryProfilingEnabled) {
-      extStartMemoryProfiling(extension, options.memoryProfilingOptions);
+    if (memoryStarted) {
       memSamplesCollectInterval = setInterval(async () => {
-        const heapProfile = extCollectHeapProfile(extension);
-        if (heapProfile) {
-          recordHeapProfilerMetrics(heapProfile);
-
-          const sends = exporters.map((exporter) =>
-            exporter.sendHeapProfile(heapProfile)
-          );
-          await Promise.allSettled(sends);
+        try {
+          const profile = extCollectHeapProfile(extension);
+          if (profile) {
+            recordHeapProfilerMetrics(profile);
+            await sendToExporters(exporters, (e) => e.sendHeapProfile(profile));
+          }
+        } catch (error) {
+          logProfilingError('Unable to collect the heap profile.', error);
         }
       }, options.collectionDuration);
 
@@ -204,52 +302,152 @@ export function startProfiling(options: ProfilingOptions) {
   });
 
   return {
-    started: true,
-    stop: async () => {
-      if (options.memoryProfilingEnabled) {
-        clearInterval(memSamplesCollectInterval);
-        extStopMemoryProfiling(extension);
-      }
-
-      clearInterval(cpuSamplesCollectInterval);
-      const cpuProfile = extStopProfiling(handle, extension);
-
-      if (cpuProfile) {
-        const sends = exporters.map((e) => e.send(cpuProfile));
-        await Promise.allSettled(sends).then((results) => {
-          for (const result of results) {
-            if (result.status === 'rejected') {
-              diag.error(
-                'Failed sending CPU profile on shutdown',
-                result.reason
-              );
-            }
-          }
-        });
-      }
+    get started() {
+      return running;
     },
+    memoryStarted,
+    stop,
   };
 }
 
-export function loadExtension(): ProfilingExtension | undefined {
-  try {
-    diag.debug('profiling: Loading');
-    return require('../native_ext').profiling;
-  } catch (e) {
-    diag.error(
-      'profiling: Unable to load extension. Profiling data will not be reported',
-      e
+function sendToExporters(
+  exporters: ProfilingExporter[],
+  send: (exporter: ProfilingExporter) => Promise<void>
+) {
+  return Promise.all(
+    exporters.map(async (exporter) => {
+      try {
+        await send(exporter);
+      } catch (error) {
+        logProfilingError('Unable to export the profile.', error);
+      }
+    })
+  );
+}
+
+function unsupportedSignalRuntimeOptions(): string[] {
+  const variables: Record<string, unknown> = process.config.variables;
+  return [
+    'v8_enable_pointer_compression',
+    'v8_enable_sandbox',
+    'v8_enable_map_packing',
+  ].filter((option) => {
+    const value = variables[option];
+    // Node can omit disabled options, notably map packing. The string '0'
+    // also means disabled; unrecognized values exclude the raw signal reader.
+    return (
+      value !== undefined && value !== 0 && value !== '0' && value !== false
     );
+  });
+}
+
+function loadSamplingBackend():
+  | { mode: SamplingMode; extension: ProfilingExtension }
+  | undefined {
+  const override =
+    process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER?.trim().toLowerCase() ||
+    undefined;
+  if (
+    override !== undefined &&
+    override !== 'compatibility' &&
+    override !== 'v8_interrupt' &&
+    override !== 'signal'
+  ) {
+    logProfilingError(
+      `Invalid SPLUNK_PROFILER_CONTEXT_SAMPLER value "${override}". Expected compatibility, v8_interrupt, or signal.`
+    );
+    return undefined;
+  }
+  const nodeMajor = Number(process.versions.node.split('.')[0]);
+  const fallbackMode = nodeMajor < 24 ? 'compatibility' : 'v8_interrupt';
+  let mode: SamplingMode = override ?? fallbackMode;
+  let extension: ProfilingExtension;
+  const loadError = override
+    ? `${override} sampling was requested but could not be loaded.`
+    : 'Unable to load extension. Profiling data will not be reported';
+  try {
+    const addon = require('../native_ext');
+    if (override === 'signal' || (override === undefined && nodeMajor >= 24)) {
+      const unsupportedOptions = unsupportedSignalRuntimeOptions();
+      const signalExtension = addon.signalSampling as
+        | SignalSamplingExtension
+        | undefined;
+      // isSupported describes the compiled signal reader. Check the host's
+      // layout options too before selecting its manager or registering ALS.
+      const signalSupported =
+        nodeMajor >= 24 &&
+        process.platform === 'linux' &&
+        unsupportedOptions.length === 0 &&
+        typeof signalExtension?.setContextStorage === 'function' &&
+        typeof signalExtension.clearContextStorage === 'function' &&
+        typeof signalExtension.registerContext === 'function' &&
+        typeof signalExtension.isSupported === 'function' &&
+        signalExtension.isSupported() === true;
+      if (signalSupported) {
+        mode = 'signal';
+      } else {
+        mode = fallbackMode;
+        const reason = unsupportedOptions.length
+          ? `unsupported V8 options: ${unsupportedOptions.join(', ')}`
+          : 'the native signal reader is unavailable on this runtime';
+        diag.info(
+          `profiling: signal sampling is not supported (${reason}); falling back to ${mode} sampling.`
+        );
+      }
+    }
+    diag.debug('profiling: Loading %s sampling backend', mode);
+    if (mode === 'signal') {
+      extension = addon.signalSampling;
+    } else if (mode === 'v8_interrupt') {
+      const contextExtension = addon.contextSampling as
+        | ContextSamplingExtension
+        | undefined;
+      if (
+        nodeMajor < 24 ||
+        typeof contextExtension?.setContextStorage !== 'function'
+      ) {
+        logProfilingError(
+          loadError,
+          `The installed native extension does not support ${mode} sampling. Rebuild it for Node.js 24 or newer.`
+        );
+        return undefined;
+      }
+      extension = contextExtension;
+    } else {
+      if (!addon.profiling) {
+        logProfilingError(
+          loadError,
+          `The installed native extension does not support ${mode} sampling.`
+        );
+        return undefined;
+      }
+      extension = addon.profiling;
+    }
+  } catch (e) {
+    logProfilingError(loadError, e);
+    return undefined;
   }
 
-  return undefined;
+  // The global context manager remains installed across SDK stop/start. Its
+  // token representation must continue to match every native profiler.
+  if (installedSamplingMode !== undefined && installedSamplingMode !== mode) {
+    logProfilingError(
+      `Cannot change SPLUNK_PROFILER_CONTEXT_SAMPLER after the ${installedSamplingMode} context manager has been installed. Restart the process to select another sampler.`
+    );
+    return undefined;
+  }
+  return { mode, extension };
+}
+
+export function loadExtension(): ProfilingExtension | undefined {
+  return loadSamplingBackend()?.extension;
 }
 
 export function noopExtension(): ProfilingExtension {
   return {
     getOrCreateCpuProfiler: (_options: NativeProfilingOptions) => -1,
     startCpuProfiler: (_handle: number) => false,
-    addTraceIdFilter: (_handle: number, _traceId: string) => {},
+    addTraceIdFilter: (_handle: number, _traceId: string) => false,
     removeTraceIdFilter: (_handle: number, _traceId: string) => {},
     start: (_options: NativeProfilingOptions) => -1,
     stop: (_handle: number) => null,

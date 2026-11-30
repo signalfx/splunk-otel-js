@@ -15,12 +15,12 @@
  */
 import { Resource } from '@opentelemetry/resources';
 import { ensureProfilingContextManager, noopExtension } from '../../profiling';
+import { logProfilingError } from '../../profiling/diagnostics';
 import { getConfigBoolean, getConfigNumber } from '../../configuration';
 import { SnapshotSpanProcessor } from './SnapshotSpanProcessor';
 import type { SnapshotPropagator } from './SnapshotPropagator';
-import type { CpuProfile, ProfilingExtension } from '../../profiling/types';
+import type { ProfilingExtension } from '../../profiling/types';
 import { OtlpHttpProfilingExporter } from '../../profiling/OtlpHttpProfilingExporter';
-import { loadExtension } from '../../profiling';
 import { recordEffectiveState } from '../../opamp/effective-state';
 
 export interface StartSnapshotProfilingOptions {
@@ -45,11 +45,15 @@ const LINGER_PERIOD_MS = 60_000;
 // stop/start cycle (see getOrCreateCpuProfiler, which reuses it).
 const SNAPSHOT_PROFILER_NAME = 'splunk-snapshot-profiler';
 
-function nativeSnapshotOptions(samplingIntervalMs: number) {
+function nativeSnapshotOptions(
+  samplingIntervalMs: number,
+  collectionIntervalMs: number
+) {
   const samplingIntervalMicroseconds = samplingIntervalMs * 1_000;
   return {
     name: SNAPSHOT_PROFILER_NAME,
     samplingIntervalMicroseconds,
+    collectionIntervalMs,
     maxSampleCutoffDelayMicroseconds: samplingIntervalMicroseconds / 2,
     recordDebugInfo: false,
     onlyFilteredStacktraces: true,
@@ -58,10 +62,10 @@ function nativeSnapshotOptions(samplingIntervalMs: number) {
 
 export class SnapshotProfiler {
   processor: SnapshotSpanProcessor;
-  extension: ProfilingExtension = loadExtension() || noopExtension();
-  profilerHandle: number = -1;
-  // The number traces currently being profiled.
+  readonly profilerHandle: number;
+  // Number of local snapshot roots across all traces.
   activeSnapshots: number = 0;
+  private readonly _activeRootsPerTrace = new Map<string, number>();
   // When false the profiler is registered but emits nothing: snapshots are not
   // begun and the collection loop does not run. Toggled at runtime by remote
   // config (the span processor is immutable once the tracer provider is built,
@@ -70,56 +74,71 @@ export class SnapshotProfiler {
 
   collectionLoop: NodeJS.Timeout;
   stopTimeout: NodeJS.Timeout | undefined;
-  exporter: OtlpHttpProfilingExporter | undefined;
-  // Current sampling interval (ms). Tracked so a remote-config change can
-  // reconfigure the native profiler and the exporter's reported sampling
-  // period without recreating the (immutable) span processor.
+  readonly exporter: OtlpHttpProfilingExporter;
   private _samplingIntervalMs: number;
-  private _endpoint: string;
-  private _resource: Resource;
+  private readonly _collectionIntervalMs: number;
+  private _beginErrorLogged = false;
 
-  constructor(options: SnapshotProfilingOptions) {
-    ensureProfilingContextManager();
-
+  constructor(
+    options: SnapshotProfilingOptions,
+    readonly extension: ProfilingExtension = ensureProfilingContextManager() ??
+      noopExtension()
+  ) {
     this.active = options.active;
     this._samplingIntervalMs = options.samplingIntervalMs;
-    this._endpoint = options.endpoint;
-    this._resource = options.resource;
+    this._collectionIntervalMs = options.collectionIntervalMs;
+    // The exporter validates the endpoint here and loads its OTLP transport
+    // on the first send, after tracing has started.
+    this.exporter = new OtlpHttpProfilingExporter({
+      endpoint: options.endpoint,
+      resource: options.resource,
+      instrumentationSource: 'snapshot',
+    });
 
     this.processor = new SnapshotSpanProcessor({
-      traceSnapshotBegin: (traceId) => {
+      traceSnapshotBegin: (rawTraceId) => {
         if (!this.active) {
           return false;
         }
-        // A fresh native start (profiler fully stopped: no active snapshots and
-        // not in the linger window) begins a new session that adopts the
-        // current sampling interval. Sync the exporter's reported period here,
-        // so a pending interval change is reflected only once the collected
-        // samples actually use it — never on an in-flight/lingering profile.
-        if (this.activeSnapshots === 0 && this.stopTimeout === undefined) {
-          if (this.exporter) {
-            this.exporter._callstackInterval = this._samplingIntervalMs;
-          }
+        // The native set compares binary IDs, so hex casing must share a count.
+        const traceId = rawTraceId.toLowerCase();
+        const rootCount = this._activeRootsPerTrace.get(traceId) ?? 0;
+        if (
+          rootCount === 0 &&
+          !this.extension.addTraceIdFilter(this.profilerHandle, traceId)
+        ) {
+          return this._skipSnapshot('Unable to add the trace ID filter.');
         }
-        this.extension.addTraceIdFilter(this.profilerHandle, traceId);
-        this.extension.startCpuProfiler(this.profilerHandle);
+        try {
+          this.extension.startCpuProfiler(this.profilerHandle);
+        } catch (error) {
+          if (rootCount === 0) this._removeFilter(traceId);
+          return this._skipSnapshot(error);
+        }
+        this._beginErrorLogged = false;
+        clearTimeout(this.stopTimeout);
+        this.stopTimeout = undefined;
+        this._activeRootsPerTrace.set(traceId, rootCount + 1);
         this.activeSnapshots += 1;
         return true;
       },
-      traceSnapshotEnd: (traceId) => {
-        this.activeSnapshots = Math.max(this.activeSnapshots - 1, 0);
-        this.extension.removeTraceIdFilter(this.profilerHandle, traceId);
+      traceSnapshotEnd: (rawTraceId) => {
+        const traceId = rawTraceId.toLowerCase();
+        const rootCount = this._activeRootsPerTrace.get(traceId);
+        if (rootCount === undefined) return;
 
-        if (this.stopTimeout !== undefined) {
-          clearTimeout(this.stopTimeout);
-          this.stopTimeout = undefined;
+        this.activeSnapshots -= 1;
+        if (rootCount > 1) {
+          this._activeRootsPerTrace.set(traceId, rootCount - 1);
+          return;
         }
+        this._activeRootsPerTrace.delete(traceId);
+        this._removeFilter(traceId);
 
         if (this.activeSnapshots === 0) {
-          this.stopTimeout = setTimeout(async () => {
-            const profile = this.extension.stop(this.profilerHandle);
-            await this._export(profile);
+          this.stopTimeout = setTimeout(() => {
             this.stopTimeout = undefined;
+            void this._collectAndExport('stop');
           }, LINGER_PERIOD_MS);
           this.stopTimeout.unref();
         }
@@ -129,40 +148,62 @@ export class SnapshotProfiler {
     // getOrCreateCpuProfiler (not a strict create) so a second SDK start/stop/
     // start cycle reuses the same-named native profiler the registry still
     // holds instead of allocating a duplicate.
-    this.profilerHandle =
-      this.extension.getOrCreateCpuProfiler(
-        nativeSnapshotOptions(options.samplingIntervalMs)
-      ) ?? -1;
-
-    this.collectionLoop = setInterval(async () => {
-      if (!this.active) {
-        return;
-      }
-      const profile = this.extension.collect(this.profilerHandle);
-      await this._export(profile);
-    }, options.collectionIntervalMs);
-    this.collectionLoop.unref();
-
-    // Tracing needs to be started after profiling, setting up the profiling exporter
-    // causes @grpc/grpc-js to be loaded, but to avoid any loads before tracing's setup
-    // has finished, load it next event loop.
-    setImmediate(() => {
-      this.exporter = new OtlpHttpProfilingExporter({
-        endpoint: this._endpoint,
-        callstackInterval: this._samplingIntervalMs,
-        resource: this._resource,
-        instrumentationSource: 'snapshot',
-      });
-    });
-  }
-
-  async _export(profile: CpuProfile | null) {
-    if (!profile || !this.exporter) {
-      return;
+    this.profilerHandle = this.extension.getOrCreateCpuProfiler(
+      nativeSnapshotOptions(
+        options.samplingIntervalMs,
+        options.collectionIntervalMs
+      )
+    );
+    if (!Number.isInteger(this.profilerHandle) || this.profilerHandle < 0) {
+      throw new Error(
+        'The native snapshot profiler returned an invalid handle.'
+      );
     }
 
-    if (profile.stacktraces.length > 0) {
-      await this.exporter.send(profile);
+    this.collectionLoop = setInterval(() => {
+      if (this.active) void this._collectAndExport('collect');
+    }, options.collectionIntervalMs);
+    this.collectionLoop.unref();
+  }
+
+  private _skipSnapshot(reason: unknown): false {
+    if (!this._beginErrorLogged) {
+      this._beginErrorLogged = true;
+      logProfilingError('Unable to begin a trace snapshot.', reason);
+    }
+    return false;
+  }
+
+  private _removeFilter(traceId: string) {
+    try {
+      this.extension.removeTraceIdFilter(this.profilerHandle, traceId);
+    } catch (error) {
+      logProfilingError('Unable to remove the snapshot trace filter.', error);
+    }
+  }
+
+  private _clearActiveSnapshots() {
+    clearTimeout(this.stopTimeout);
+    this.stopTimeout = undefined;
+    // Late span ends must not release filters from the next session.
+    this.processor.clearActiveSnapshots();
+    for (const traceId of this._activeRootsPerTrace.keys()) {
+      this._removeFilter(traceId);
+    }
+    this._activeRootsPerTrace.clear();
+    this.activeSnapshots = 0;
+  }
+
+  private async _collectAndExport(action: 'collect' | 'stop') {
+    try {
+      const profile = this.extension[action](this.profilerHandle);
+      if (profile && profile.stacktraces.length > 0)
+        await this.exporter.send(profile);
+    } catch (error) {
+      logProfilingError(
+        `Unable to ${action} and export the snapshot profile.`,
+        error
+      );
     }
   }
 
@@ -171,22 +212,10 @@ export class SnapshotProfiler {
     // (e.g. an old provider after a start/stop/start cycle) trips the inactive
     // guard instead of calling the native profiler on a stopped handle.
     this.active = false;
-    clearTimeout(this.stopTimeout);
     clearInterval(this.collectionLoop);
-    // Remove the native trace-id filters of any in-flight traces. The native
-    // profiler is reused across SDK start/stop cycles (getOrCreateCpuProfiler)
-    // and native stop() does not clear the filter table, so leaving these
-    // behind would leak stale trace ids into the next start (mirrors the
-    // setActive(false) path).
-    for (const traceId of this.processor.clearActiveSnapshots()) {
-      this.extension.removeTraceIdFilter(this.profilerHandle, traceId);
-    }
+    this._clearActiveSnapshots();
 
-    const profile = this.extension.stop(this.profilerHandle);
-
-    if (profile) {
-      await this._export(profile);
-    }
+    await this._collectAndExport('stop');
   }
 
   // Turns snapshot collection on or off at runtime without touching the
@@ -201,48 +230,23 @@ export class SnapshotProfiler {
     this.active = active;
 
     if (!active) {
-      if (this.stopTimeout !== undefined) {
-        clearTimeout(this.stopTimeout);
-        this.stopTimeout = undefined;
-      }
-      this.activeSnapshots = 0;
-      // Drop in-flight span->trace mappings so spans that began while active do
-      // not later fire an unbalanced traceSnapshotEnd against the now-stopped
-      // profiler (which would drive activeSnapshots negative / re-arm the loop).
-      // Remove their native trace-id filters too: the handle is reused on the
-      // next setActive(true), and the native stop() does not clear the filter
-      // table, so without this each off/on cycle would leak the in-flight
-      // entries (their traceSnapshotEnd -> removeTraceIdFilter never runs).
-      for (const traceId of this.processor.clearActiveSnapshots()) {
-        this.extension.removeTraceIdFilter(this.profilerHandle, traceId);
-      }
+      this._clearActiveSnapshots();
       // Export the final in-flight profile rather than dropping it (mirrors
       // stop()); fire-and-forget since setActive is synchronous.
-      const profile = this.extension.stop(this.profilerHandle);
-      void this._export(profile);
+      void this._collectAndExport('stop');
     }
   }
 
-  // Reconfigures the sampling interval at runtime (remote config) without
-  // recreating the immutable span processor. getOrCreateCpuProfiler re-applies
-  // the interval to the same-named native profiler; v8 bakes the interval in at
-  // start, so the change takes effect on the next snapshot the profiler begins
-  // (the native profiler is stopped between snapshots).
-  //
-  // The exporter's reported sampling period is deliberately NOT updated here: a
-  // snapshot may be mid-collection or in its linger window, still sampling at
-  // the old interval. Updating now would serialize old-interval samples with
-  // the new period. traceSnapshotBegin syncs the exporter on the next fresh
-  // native start instead, when the collected samples actually use the new rate.
+  // The native sampler reports which interval it used for each recording.
   setSamplingInterval(samplingIntervalMs: number) {
     if (this._samplingIntervalMs === samplingIntervalMs) {
       return;
     }
 
-    this._samplingIntervalMs = samplingIntervalMs;
     this.extension.getOrCreateCpuProfiler(
-      nativeSnapshotOptions(samplingIntervalMs)
+      nativeSnapshotOptions(samplingIntervalMs, this._collectionIntervalMs)
     );
+    this._samplingIntervalMs = samplingIntervalMs;
   }
 }
 
@@ -265,21 +269,25 @@ export function startSnapshotProfiling(options: StartSnapshotProfilingOptions) {
 
   const active = options.active ?? true;
 
-  profiler = new SnapshotProfiler({
-    serviceName: options.serviceName,
-    endpoint: options.endpoint,
-    resource: options.resource,
-    samplingIntervalMs,
-    collectionIntervalMs,
-    active,
-  });
+  const extension = ensureProfilingContextManager();
+  if (extension) {
+    try {
+      profiler = new SnapshotProfiler(
+        {
+          ...options,
+          samplingIntervalMs,
+          collectionIntervalMs,
+          active,
+        },
+        extension
+      );
+    } catch (error) {
+      logProfilingError('Unable to initialize snapshot profiling.', error);
+    }
+  }
 
-  // The snapshot profiler can only actually run when the native profiler handle
-  // is valid; a no-op extension (or a failed getOrCreateCpuProfiler) leaves it at -1,
-  // in which case nothing is collected. An inactive pre-registered profiler is
-  // reported as disabled until toggled on.
   recordEffectiveState({
-    snapshotProfilerEnabled: active && profiler.profilerHandle >= 0,
+    snapshotProfilerEnabled: isSnapshotProfilingActive(),
     snapshotSamplingInterval: samplingIntervalMs,
   });
 }
@@ -296,23 +304,16 @@ export function setSnapshotProfilingActive(
     return false;
   }
 
-  // Apply an interval change before toggling active: the native interval is
-  // baked in at the next start, so reconfiguring while the profiler is (about
-  // to be) stopped ensures the next snapshot uses it.
+  // Configure the interval before enabling the next snapshot.
   if (typeof samplingIntervalMs === 'number' && samplingIntervalMs > 0) {
     profiler.setSamplingInterval(samplingIntervalMs);
     recordEffectiveState({ snapshotSamplingInterval: samplingIntervalMs });
   }
 
-  // Resolve the reachable state before toggling: activating without a valid
-  // native profiler handle would leave profiler.active=true (so the propagator
-  // injects snapshot-volume baggage downstream) while this agent can collect
-  // nothing. Gate setActive on the effective state instead.
-  const effective = active && profiler.profilerHandle >= 0;
-  profiler.setActive(effective);
+  profiler.setActive(active);
 
-  recordEffectiveState({ snapshotProfilerEnabled: effective });
-  return effective;
+  recordEffectiveState({ snapshotProfilerEnabled: active });
+  return active;
 }
 
 export function registerSnapshotPropagator(p: SnapshotPropagator) {

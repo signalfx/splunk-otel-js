@@ -38,7 +38,6 @@ import { ReadableLogRecord } from '@opentelemetry/sdk-logs';
 export type ProfilerInstrumentationSource = 'continuous' | 'snapshot';
 
 export interface ExporterOptions {
-  callstackInterval: number;
   endpoint: string;
   instrumentationSource: ProfilerInstrumentationSource;
   resource: Resource;
@@ -81,7 +80,6 @@ function createEndpoint(endpoint: string) {
 const OTEL_PROFILING_VERSION = '0.1.0';
 
 export class OtlpHttpProfilingExporter implements ProfilingExporter {
-  _callstackInterval: number;
   _endpoint: string;
   _exporter: OTLPLogExporter | undefined;
   _resource: Resource;
@@ -89,7 +87,6 @@ export class OtlpHttpProfilingExporter implements ProfilingExporter {
   _scope: InstrumentationScope;
 
   constructor(options: ExporterOptions) {
-    this._callstackInterval = options.callstackInterval;
     this._endpoint = createEndpoint(options.endpoint);
     this._resource = resourceFromAttributes({
       [ATTR_TELEMETRY_SDK_LANGUAGE]: 'node',
@@ -115,9 +112,7 @@ export class OtlpHttpProfilingExporter implements ProfilingExporter {
       this._instrumentationSource
     );
 
-    return encode(
-      serialize(profile, { samplingPeriodMillis: this._callstackInterval })
-    )
+    return encode(serialize(profile))
       .then((serializedProfile) => {
         const ts = hrTime();
 

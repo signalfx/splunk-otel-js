@@ -31,14 +31,21 @@ bool HexToBinary(const char* hex, size_t hex_len, uint8_t* buffer, size_t buffer
   int64_t buffer_pos = int64_t(buffer_size) - (hex_size + 1) / 2;
   int64_t last_hex_pos = hex_size - 1;
 
+  // A non-hex digit maps to 0xff. Track it while decoding in one pass.
+  uint8_t digits = 0;
   int64_t i = 0;
   for (; i < last_hex_pos; i += 2) {
-    buffer[buffer_pos++] = (HexToInt(hex[i]) << 4) | HexToInt(hex[i + 1]);
+    const uint8_t high = HexToInt(hex[i]);
+    const uint8_t low = HexToInt(hex[i + 1]);
+    digits |= high | low;
+    buffer[buffer_pos++] = static_cast<uint8_t>((high << 4) | low);
   }
 
   if (i == last_hex_pos) {
-    buffer[buffer_pos] = HexToInt(hex[i]);
+    const uint8_t last = HexToInt(hex[i]);
+    digits |= last;
+    buffer[buffer_pos] = last;
   }
 
-  return true;
+  return digits != UINT8_MAX;
 }

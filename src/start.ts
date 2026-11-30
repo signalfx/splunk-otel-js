@@ -43,6 +43,7 @@ import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import { StartLoggingOptions, startLogging } from './logging';
 import { startOpAMP, type StartOpAMPOptions, type OpAMPHandle } from './opamp';
 import {
+  getEffectiveState,
   recordEffectiveState,
   resetEffectiveState,
 } from './opamp/effective-state';
@@ -191,8 +192,7 @@ export const start = (options: Partial<Options> = {}) => {
   // remote config is off, only default it on when the memory profiler actually
   // started. An explicit SPLUNK_METRICS_ENABLED still wins over this default.
   const metricsEnabledByDefault =
-    remoteConfigEnabled ||
-    (profilerEnabled && profilingOptions.memoryProfilingEnabled);
+    remoteConfigEnabled || getEffectiveState().memoryProfilerEnabled === true;
 
   if (isSnapshotProfilingEnabled()) {
     startSnapshotProfiling({
@@ -205,8 +205,7 @@ export const start = (options: Partial<Options> = {}) => {
     // on at runtime — tracer-provider span processors are immutable once built,
     // so the processor must be registered before tracing starts.
     //
-    // This also installs the profiling context manager (the SnapshotProfiler
-    // constructor calls ensureProfilingContextManager) before startTracing runs
+    // This also installs the profiling context manager before startTracing runs
     // below. That is what lets a *later* remote-config CPU enable produce
     // trace-correlated profiles: by the time tracing claims the global context
     // manager it sees the profiling one already set and defers, so the runtime

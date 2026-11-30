@@ -86,6 +86,41 @@ jobs:
           name: prebuilds-linux-musl-${{ matrix.node_api_target }}
           path: prebuilds
 
+  profiling-linux-musl:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['ubuntu-latest', 'ubuntu-24.04-arm']
+        nodejs: ['24', '25', '26']
+        include:
+          - os: 'ubuntu-latest'
+            platform: 'linux/amd64'
+          - os: 'ubuntu-24.04-arm'
+            platform: 'linux/arm64'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # 6.0.2
+      - name: Build and test profiling on Alpine
+        run: |
+          docker run --rm --platform "${{ matrix.platform }}" -v "$PWD:/work" -w /work "node:${{ matrix.nodejs }}-alpine" sh -eu -c '
+            apk add --no-cache python3 make g++ git binutils
+            npm ci --ignore-scripts
+            node /usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild --nodedir=/usr/local
+            npm run compile
+            node --require ts-node/register/transpile-only --test --test-concurrency=1 \
+              test/profiling/context_sampling.test.ts \
+              test/profiling/context_sampling_integration.test.ts \
+              test/profiling/signal_sampling.test.ts \
+              test/profiling/signal_sampling_integration.test.ts \
+              test/profiling/native_storage.test.ts \
+              test/profiling/sampler_selection.test.ts \
+              test/profiling/native_dependencies.test.ts \
+              test/profiling/native_runtime_compatibility.test.ts \
+              test/profiling/extension.test.ts
+          '
+
   prebuilds-linux-musl-arm64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -299,6 +334,11 @@ jobs:
         run: npm ci
       - name: Build native extension
         run: npm run prebuild:current
+      - name: Verify ARM64 SIGPROF support
+        if: ${{ matrix.nodejs == '24' || matrix.nodejs == '25' || matrix.nodejs == '26' }}
+        run: |
+          command -v readelf
+          node -e "const assert = require('node:assert/strict'); assert.equal(process.arch, 'arm64'); assert.equal(require('node-gyp-build')(process.cwd()).signalSampling.isSupported(), true);"
       - name: Test
         run: npm run test
 

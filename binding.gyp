@@ -11,6 +11,9 @@
       "src/native_ext/metrics.cpp",
       "src/native_ext/memory_profiling.cpp",
       "src/native_ext/profiling.cpp",
+      "src/native_ext/context_sampling.cpp",
+      "src/native_ext/signal_context_reader.cpp",
+      "src/native_ext/signal_sampling.cpp",
       "src/native_ext/util/modp_numtoa.cpp",
       "src/native_ext/util/platform.cpp",
       "src/native_ext/xxhash/xxhash.cpp"
@@ -28,6 +31,11 @@
         "cflags_cc": [
           "-Wno-attributes",
           "-Wno-deprecated-declarations"
+        ],
+        "ldflags": [
+          "-Wl,--as-needed",
+          # Avoid lazy symbol resolution in the SIGPROF handler.
+          "-Wl,-z,now"
         ]
       }],
       ["OS == 'win'", {

@@ -28,8 +28,8 @@ import {
   _setDefaultOptions,
   defaultExporterFactory,
 } from '../../src/profiling';
+import { AsyncHooksContextManager } from '../../src/profiling/compatibility/AsyncHooksContextManager';
 import { ProfilingStacktrace } from '../../src/profiling/types';
-import { ProfilingContextManager } from '../../src/profiling/ProfilingContextManager';
 import {
   CpuProfile,
   HeapProfile,
@@ -100,7 +100,19 @@ describe('profiling', () => {
   });
 
   describe('startProfiling', () => {
-    it('exports stacktraces', async () => {
+    it('exports compatibility-mode stacktraces with span IDs using the bundled async hooks manager', async (t) => {
+      const previousSampler = process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER;
+      // Compatibility mode is the default below Node 24 and an explicit selection on newer Node.
+      if (Number(process.versions.node.split('.')[0]) < 24) {
+        delete process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER;
+      } else {
+        process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER = 'compatibility';
+      }
+      t.after(() => {
+        if (previousSampler === undefined)
+          delete process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER;
+        else process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER = previousSampler;
+      });
       let sendCallCount = 0;
       const stacktracesReceived: ProfilingStacktrace[] = [];
       const exporter: ProfilingExporter = {
@@ -126,21 +138,27 @@ describe('profiling', () => {
         },
       });
 
-      assert(
-        context['_getContextManager']() instanceof ProfilingContextManager
+      assert.ok(
+        context['_getContextManager']() instanceof AsyncHooksContextManager
       );
 
       const span = trace.getTracer('test-tracer').startSpan('test-span');
       const { spanId: expectedSpanId, traceId: expectedTraceId } =
         span.spanContext();
 
-      context.with(trace.setSpan(context.active(), span), () => {
-        spinMs(3_000);
-        span.end();
-      });
+      const work = context.bind(
+        trace.setSpan(context.active(), span),
+        async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.strictEqual(trace.getActiveSpan(), span);
+          spinMs(3_000);
+          span.end();
+        }
+      );
+      await work();
 
-      // let runtime empty the task-queue and disable profiling
       await sleep(1000);
+      const periodicSends = sendCallCount;
       await stop();
 
       // It might be possible all stacktraces will not be available,
@@ -162,8 +180,12 @@ describe('profiling', () => {
         `No stacktrace had span info: ${inspect(stacktracesReceived)}`
       );
 
-      // Stop flushes the exporters, hence the extra call count
-      assert.deepStrictEqual(sendCallCount, 2);
+      assert.ok(periodicSends > 0, 'Expected a periodic CPU profile');
+      assert.equal(
+        sendCallCount,
+        periodicSends + 1,
+        'Expected a final CPU profile on stop'
+      );
     });
   });
 });

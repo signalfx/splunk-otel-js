@@ -16,3 +16,9 @@ derived from @opentelemetry/instrumentation-mysql2
 licensed under the Apache License, Version 2.0, Copyright The OpenTelemetry
 Authors. See src/instrumentations/external/mysql2/LICENSE for the full license
 text.
+
+The async hooks context manager in src/profiling/compatibility is derived from
+@opentelemetry/context-async-hooks 2.11.0, Copyright The OpenTelemetry Authors,
+under the Apache License, Version 2.0 (see LICENSE). The local copy exposes the
+context stack operations for recording span activations.
+https://github.com/open-telemetry/opentelemetry-js/tree/v2.11.0/packages/opentelemetry-context-async-hooks/src

@@ -1,0 +1,499 @@
+/*
+ * Copyright Splunk Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { ROOT_CONTEXT, trace, TraceFlags } from '@opentelemetry/api';
+import type { SpanContext } from '@opentelemetry/api';
+import { strict as assert } from 'node:assert';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { after, afterEach, before, describe, it } from 'node:test';
+import { loadExtension } from '../../src/profiling';
+import { V8InterruptProfilingContextManager } from '../../src/profiling/V8InterruptProfilingContextManager';
+import type {
+  CpuProfile,
+  NativeProfilingOptions,
+  ProfilingExtension,
+} from '../../src/profiling/types';
+
+const nativeAddon = require('../../src/native_ext');
+const extension: ProfilingExtension = nativeAddon.contextSampling;
+const samplerVariable = 'SPLUNK_PROFILER_CONTEXT_SAMPLER';
+
+const firstSpan: SpanContext = {
+  traceId: '11111111111111111111111111111111',
+  spanId: 'aaaaaaaaaaaaaaaa',
+  traceFlags: TraceFlags.SAMPLED,
+};
+const secondSpan: SpanContext = {
+  traceId: '22222222222222222222222222222222',
+  spanId: 'bbbbbbbbbbbbbbbb',
+  traceFlags: TraceFlags.SAMPLED,
+};
+const firstContext = trace.setSpanContext(ROOT_CONTEXT, firstSpan);
+const secondContext = trace.setSpanContext(ROOT_CONTEXT, secondSpan);
+
+function spin() {
+  const end = performance.now() + 75;
+  while (performance.now() < end) {}
+}
+
+function assertSamples(
+  profile: CpuProfile,
+  functionName: string,
+  expected?: SpanContext
+) {
+  const samples = profile.stacktraces.filter(({ stacktrace }) =>
+    stacktrace.some((frame) => frame[1] === functionName)
+  );
+  assert.ok(samples.length > 0, `No samples captured in ${functionName}`);
+  for (const sample of samples) {
+    assert.equal(
+      sample.traceId?.toString('hex'),
+      expected?.traceId,
+      `Incorrect trace in ${functionName}`
+    );
+    assert.equal(
+      sample.spanId?.toString('hex'),
+      expected?.spanId,
+      `Incorrect span in ${functionName}`
+    );
+    assert.match(sample.timestamp, /^\d{19,}$/);
+    assert.ok(sample.stacktrace.length <= 128);
+  }
+}
+
+describe(
+  'V8 interrupt profiling backend',
+  { skip: Number(process.versions.node.split('.')[0]) < 24 },
+  () => {
+    let manager: V8InterruptProfilingContextManager;
+    let previousSampler: string | undefined;
+    const handles = new Set<number>();
+    let profilerNumber = 0;
+
+    function start(options: Partial<NativeProfilingOptions> = {}) {
+      const handle = extension.start({
+        name: `context-sampling-test-${profilerNumber++}`,
+        samplingIntervalMicroseconds: 1000,
+        ...options,
+      });
+      handles.add(handle);
+      return handle;
+    }
+
+    before(() => {
+      previousSampler = process.env[samplerVariable];
+      process.env[samplerVariable] = 'v8_interrupt';
+      assert.ok(extension, 'Rebuild the native addon for context sampling');
+      manager = new V8InterruptProfilingContextManager().enable();
+    });
+
+    afterEach(() => {
+      for (const handle of handles) extension.stop(handle);
+      handles.clear();
+    });
+
+    after(() => {
+      manager?.disable();
+      if (previousSampler === undefined) delete process.env[samplerVariable];
+      else process.env[samplerVariable] = previousSampler;
+    });
+
+    it('selects the interrupt backend when explicitly requested', () => {
+      assert.strictEqual(loadExtension(), extension);
+      try {
+        process.env[samplerVariable] = 'compatibility';
+        assert.strictEqual(loadExtension(), nativeAddon.profiling);
+      } finally {
+        process.env[samplerVariable] = 'v8_interrupt';
+      }
+    });
+
+    it('captures the executing span after awaits and timers in interleaved requests', async () => {
+      const handle = start();
+      const first = manager.with(firstContext, async () => {
+        (function firstBeforeAwait() {
+          spin();
+        })();
+        await Promise.resolve();
+        (function firstAfterAwait() {
+          spin();
+        })();
+        await new Promise<void>((resolve) => {
+          setTimeout(() => {
+            (function firstTimerCallback() {
+              spin();
+            })();
+            resolve();
+          }, 0);
+        });
+        (function firstAfterTimer() {
+          spin();
+        })();
+      });
+      const second = manager.with(secondContext, async () => {
+        (function secondBeforeAwait() {
+          spin();
+        })();
+        await Promise.resolve();
+        (function secondAfterAwait() {
+          spin();
+        })();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        (function secondAfterImmediate() {
+          spin();
+        })();
+      });
+      await Promise.all([first, second]);
+      (function outsideRequests() {
+        spin();
+      })();
+
+      const profile = extension.stop(handle)!;
+      assert.ok(profile);
+      for (const name of [
+        'firstBeforeAwait',
+        'firstAfterAwait',
+        'firstTimerCallback',
+        'firstAfterTimer',
+      ])
+        assertSamples(profile, name, firstSpan);
+      for (const name of [
+        'secondBeforeAwait',
+        'secondAfterAwait',
+        'secondAfterImmediate',
+      ])
+        assertSamples(profile, name, secondSpan);
+      assertSamples(profile, 'outsideRequests');
+    });
+
+    it('restores nested spans, explicit root scopes, and throwing scopes', () => {
+      const childSpan = { ...firstSpan, spanId: secondSpan.spanId };
+      const childContext = trace.setSpanContext(firstContext, childSpan);
+      const handle = start();
+      manager.with(firstContext, () => {
+        (function outerBeforeChild() {
+          spin();
+        })();
+        manager.with(childContext, () => {
+          (function nestedChild() {
+            spin();
+          })();
+          manager.with(ROOT_CONTEXT, () => {
+            (function explicitRoot() {
+              spin();
+            })();
+          });
+          (function childAfterRoot() {
+            spin();
+          })();
+        });
+        assert.throws(
+          () =>
+            manager.with(secondContext, () => {
+              (function throwingChild() {
+                spin();
+              })();
+              throw new Error('expected test exception');
+            }),
+          /expected test exception/
+        );
+        (function outerAfterException() {
+          spin();
+        })();
+      });
+      (function rootAfterException() {
+        spin();
+      })();
+
+      const profile = extension.stop(handle)!;
+      assertSamples(profile, 'outerBeforeChild', firstSpan);
+      assertSamples(profile, 'nestedChild', childSpan);
+      assertSamples(profile, 'explicitRoot');
+      assertSamples(profile, 'childAfterRoot', childSpan);
+      assertSamples(profile, 'throwingChild', secondSpan);
+      assertSamples(profile, 'outerAfterException', firstSpan);
+      assertSamples(profile, 'rootAfterException');
+    });
+
+    it('propagates the context of bound callbacks', () => {
+      const handle = start();
+      const bound = manager.bind(firstContext, function boundCallback() {
+        spin();
+      });
+      manager.with(secondContext, bound);
+      const profile = extension.stop(handle)!;
+      assertSamples(profile, 'boundCallback', firstSpan);
+    });
+
+    it('keeps other AsyncLocalStorage stores independent of sampling tokens', async () => {
+      const storage = new AsyncLocalStorage<Buffer>();
+      const unrelatedToken = Buffer.alloc(24, 0xff);
+      const nestedToken = Buffer.alloc(24, 0xee);
+      const handle = start();
+      try {
+        await storage.run(unrelatedToken, async () => {
+          await manager.with(firstContext, async () => {
+            await Promise.resolve();
+            assert.strictEqual(storage.getStore(), unrelatedToken);
+            await storage.run(nestedToken, async () => {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              assert.strictEqual(storage.getStore(), nestedToken);
+              (function otherStorageNested() {
+                spin();
+              })();
+            });
+            assert.strictEqual(storage.getStore(), unrelatedToken);
+            (function otherStorageRestored() {
+              spin();
+            })();
+          });
+          assert.strictEqual(storage.getStore(), unrelatedToken);
+          (function otherStorageWithoutSpan() {
+            spin();
+          })();
+        });
+        assert.equal(storage.getStore(), undefined);
+        const profile = extension.stop(handle)!;
+        assertSamples(profile, 'otherStorageNested', firstSpan);
+        assertSamples(profile, 'otherStorageRestored', firstSpan);
+        assertSamples(profile, 'otherStorageWithoutSpan');
+      } finally {
+        storage.disable();
+      }
+    });
+
+    it('samples concurrent profilers at independent intervals and stops them independently', () => {
+      const fast = start({ samplingIntervalMicroseconds: 1000 });
+      const slow = start({ samplingIntervalMicroseconds: 20_000 });
+      manager.with(firstContext, function concurrentSamplers() {
+        spin();
+        spin();
+      });
+      const fastProfile = extension.stop(fast)!;
+      const slowProfile = extension.collect(slow)!;
+      assertSamples(fastProfile, 'concurrentSamplers', firstSpan);
+      assertSamples(slowProfile, 'concurrentSamplers', firstSpan);
+      assert.ok(
+        fastProfile.stacktraces.length > slowProfile.stacktraces.length,
+        'The 1 ms sampler should capture more samples than the 20 ms sampler'
+      );
+      manager.with(secondContext, function remainingSampler() {
+        spin();
+      });
+      assertSamples(extension.stop(slow)!, 'remainingSampler', secondSpan);
+      assert.equal(extension.collect(fast), null);
+    });
+
+    it('decides trace filtering when the sample is captured', () => {
+      const handle = start({ onlyFilteredStacktraces: true });
+      extension.addTraceIdFilter(handle, firstSpan.traceId);
+      manager.with(firstContext, function acceptedBeforeRemoval() {
+        spin();
+      });
+      manager.with(secondContext, function neverAccepted() {
+        spin();
+      });
+      extension.removeTraceIdFilter(handle, firstSpan.traceId);
+      manager.with(firstContext, function rejectedAfterRemoval() {
+        spin();
+      });
+      const profile = extension.collect(handle)!;
+      assertSamples(profile, 'acceptedBeforeRemoval', firstSpan);
+      assert.ok(
+        profile.stacktraces.every(
+          (sample) => sample.traceId?.toString('hex') === firstSpan.traceId
+        )
+      );
+      assert.ok(
+        !profile.stacktraces.some((sample) =>
+          sample.stacktrace.some((frame) =>
+            ['neverAccepted', 'rejectedAfterRemoval'].includes(
+              frame[1] as string
+            )
+          )
+        )
+      );
+      manager.with(firstContext, spin);
+      assert.equal(extension.stop(handle)!.stacktraces.length, 0);
+    });
+
+    it('drains collected samples and reuses stopped profiler handles', () => {
+      const name = 'context-sampling-restart';
+      const handle = start({ name });
+      manager.with(firstContext, function beforeFirstCollection() {
+        spin();
+      });
+      const first = extension.collect(handle)!;
+      assertSamples(first, 'beforeFirstCollection', firstSpan);
+      manager.with(secondContext, function afterFirstCollection() {
+        spin();
+      });
+      const second = extension.collect(handle)!;
+      assertSamples(second, 'afterFirstCollection', secondSpan);
+      assert.ok(
+        !second.stacktraces.some(({ stacktrace }) =>
+          stacktrace.some((frame) => frame[1] === 'beforeFirstCollection')
+        )
+      );
+      assert.ok(extension.stop(handle));
+      assert.equal(extension.stop(handle), null);
+      assert.equal(extension.collect(handle), null);
+
+      const restarted = start({ name, samplingIntervalMicroseconds: 2000 });
+      assert.equal(restarted, handle);
+      assert.equal(extension.startCpuProfiler(handle), false);
+      manager.with(firstContext, function afterRestart() {
+        spin();
+      });
+      assertSamples(extension.stop(handle)!, 'afterRestart', firstSpan);
+      assert.equal(extension.startCpuProfiler(handle), true);
+      manager.with(secondContext, function afterHandleRestart() {
+        spin();
+      });
+      assertSamples(extension.stop(handle)!, 'afterHandleRestart', secondSpan);
+    });
+
+    it('applies a running profiler interval change only after restart', () => {
+      const name = 'context-sampling-reconfigure';
+      const handle = start({ name, samplingIntervalMicroseconds: 1000 });
+      assert.equal(
+        extension.getOrCreateCpuProfiler({
+          name,
+          samplingIntervalMicroseconds: 1_000_000,
+        }),
+        handle
+      );
+      manager.with(firstContext, function currentIntervalUnchanged() {
+        spin();
+      });
+      const collected = extension.collect(handle)!;
+      assert.equal(collected.samplingIntervalMicroseconds, 1_000);
+      assertSamples(collected, 'currentIntervalUnchanged', firstSpan);
+      assert.equal(extension.stop(handle)!.samplingIntervalMicroseconds, 1_000);
+
+      assert.equal(extension.startCpuProfiler(handle), true);
+      manager.with(firstContext, spin);
+      const restarted = extension.stop(handle)!;
+      assert.equal(restarted.samplingIntervalMicroseconds, 1_000_000);
+      assert.equal(
+        restarted.stacktraces.length,
+        0,
+        'The restarted 1 s sampler must not sample a 75 ms window'
+      );
+
+      assert.equal(
+        extension.getOrCreateCpuProfiler({
+          name,
+          samplingIntervalMicroseconds: 1000,
+        }),
+        handle
+      );
+      assert.equal(extension.startCpuProfiler(handle), true);
+      manager.with(secondContext, function updatedStoppedInterval() {
+        spin();
+      });
+      assertSamples(
+        extension.stop(handle)!,
+        'updatedStoppedInterval',
+        secondSpan
+      );
+    });
+
+    it('rejects invalid sampling intervals', () => {
+      for (const samplingIntervalMicroseconds of [
+        0,
+        -1,
+        NaN,
+        Infinity,
+        0.5,
+        2 ** 31,
+      ]) {
+        assert.throws(
+          () =>
+            extension.getOrCreateCpuProfiler({
+              name: 'invalid-context-sampling-interval',
+              samplingIntervalMicroseconds,
+            }),
+          /interval|sampling/i
+        );
+      }
+    });
+
+    it('works without createHook and exits with an active sampler', () => {
+      const output = execFileSync(
+        process.execPath,
+        [
+          '--require',
+          require.resolve('ts-node/register/transpile-only'),
+          join(__dirname, 'fixtures/context_sampling_exit.ts'),
+        ],
+        {
+          encoding: 'utf8',
+          timeout: 20_000,
+          env: { ...process.env, [samplerVariable]: 'v8_interrupt' },
+        }
+      );
+      assert.match(output, /context sampling completed without hooks/);
+    });
+
+    it('samples safely during allocation, GC, and modified built-in prototypes', () => {
+      const output = execFileSync(
+        process.execPath,
+        [
+          '--expose-gc',
+          '--require',
+          require.resolve('ts-node/register/transpile-only'),
+          join(__dirname, 'fixtures/context_sampling_safety.ts'),
+        ],
+        {
+          encoding: 'utf8',
+          timeout: 20_000,
+          env: { ...process.env, [samplerVariable]: 'v8_interrupt' },
+        }
+      );
+      assert.match(output, /context sampling safety checks completed/);
+    });
+
+    it(
+      'rejects the legacy AsyncLocalStorage implementation',
+      {
+        skip: !process.allowedNodeEnvironmentFlags.has(
+          '--no-async-context-frame'
+        ),
+      },
+      () => {
+        const output = execFileSync(
+          process.execPath,
+          [
+            '--no-async-context-frame',
+            '--require',
+            require.resolve('ts-node/register/transpile-only'),
+            join(__dirname, 'fixtures/context_sampling_safety.ts'),
+            '--expect-unsupported',
+          ],
+          {
+            encoding: 'utf8',
+            timeout: 20_000,
+            env: { ...process.env, [samplerVariable]: 'v8_interrupt' },
+          }
+        );
+        assert.match(output, /legacy AsyncLocalStorage rejected/);
+      }
+    );
+  }
+);

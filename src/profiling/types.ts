@@ -19,6 +19,8 @@ import type { ResourceFactory } from '../types';
 export interface NativeProfilingOptions {
   name: string;
   samplingIntervalMicroseconds: number;
+  /** Expected time between collections. */
+  collectionIntervalMs?: number;
   maxSampleCutoffDelayMicroseconds?: number;
   recordDebugInfo?: boolean;
   // Stacktraces not matching a filter will be discarded.
@@ -31,18 +33,31 @@ export interface ProfilingStacktrace {
   timestamp: string;
   /** Formatted stacktrace. */
   stacktrace: ProfilingStackFrame[];
-  traceId: Buffer;
-  spanId: Buffer;
+  traceId?: Buffer;
+  spanId?: Buffer;
 }
 
 export interface CpuProfile {
   /** Timestamp when profiling was started (nanoseconds since Unix epoch). */
   startTimeNanos: string;
+  /** Sampling interval used for this recording. */
+  samplingIntervalMicroseconds: number;
   stacktraces: ProfilingStacktrace[];
 
   profilerStartDuration: number;
   profilerStopDuration: number;
   profilerProcessingStepDuration: number;
+  /**
+   * `signal`: context records dropped when its SIGPROF buffer is full
+   * `v8_interrupt`: stack samples dropped when it reaches its sample
+   * count or byte limit.
+   * `compatibility`: not used.
+   */
+  droppedSamples?: number;
+  /**
+   * V8 samples without a unique signal match, plus failed context registrations.
+   */
+  contextMisses?: number;
 }
 
 export interface ProfilingStackFrame extends Array<string | number> {
@@ -77,15 +92,14 @@ export interface HeapProfile {
 }
 
 export interface ProfilingExtension {
-  // Gets or creates a profiler by name, but doesn't start it. Reuses (and
-  // re-applies the options to) an existing same-named profiler instead of
-  // allocating a new one; the native registry is append-only, so this lets the
-  // snapshot profiler survive an SDK stop/start cycle and pick up a changed
-  // sampling interval (honored by the next startCpuProfiler).
+  // Creates or reconfigures the named profiler without starting it. A changed
+  // interval takes effect when the sampler starts its next recording.
   getOrCreateCpuProfiler(options: NativeProfilingOptions): number;
   // Start the profiler, no-op if it is already running.
   startCpuProfiler(handle: number): boolean;
-  addTraceIdFilter(handle: number, traceId: string): void;
+  /** Returns true if the filter was added or was already present on this handle. */
+  addTraceIdFilter(handle: number, traceId: string): boolean;
+  /** The caller supplies a valid OpenTelemetry trace ID. */
   removeTraceIdFilter(handle: number, traceId: string): void;
   // Creates and immediately starts the profiler.
   // Kept for backwards compat, can be refactored out.
@@ -97,6 +111,26 @@ export interface ProfilingExtension {
   startMemoryProfiling(options?: MemoryProfilingOptions): void;
   stopMemoryProfiling(): void;
   collectHeapProfile(): HeapProfile | null;
+}
+
+export interface ContextSamplingExtension extends ProfilingExtension {
+  /** Registers the AsyncLocalStorage instance containing private sampling tokens. */
+  setContextStorage(storage: object): void;
+}
+
+export interface SignalSamplingExtension extends ProfilingExtension {
+  /** Whether this build supports signal sampling on its Node/V8 runtime. */
+  isSupported(): boolean;
+  /** Registers the AsyncLocalStorage instance containing private sampling tokens. */
+  setContextStorage(storage: object): void;
+  /** Clears registration only if this storage is still the registered instance. */
+  clearContextStorage(storage: object): void;
+  /**
+   * Returns an opaque positive integer token for SIGPROF lookup while `owner` is live,
+   * or `0` on a type/length mismatch or full registry.
+   * Callers must validate IDs with `isSpanContextValid`.
+   */
+  registerContext(owner: object, traceId: string, spanId: string): number;
 }
 
 export type ProfilingExporterFactory = (

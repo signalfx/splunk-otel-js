@@ -23,6 +23,8 @@ import {
 } from '@opentelemetry/api';
 import { Span as SdkSpan } from '@opentelemetry/sdk-trace';
 import { strict as assert } from 'assert';
+import { gunzipSync } from 'node:zlib';
+import { InMemoryLogRecordExporter } from '@opentelemetry/sdk-logs';
 import {
   after,
   afterEach,
@@ -39,11 +41,11 @@ import {
   SnapshotProfiler,
   snapshotProfiler,
 } from '../../src/tracing/snapshots/Snapshots';
-import * as profilingIndex from '../../src/profiling';
 import { noopExtension } from '../../src/profiling';
+import { V8InterruptProfilingContextManager } from '../../src/profiling/V8InterruptProfilingContextManager';
+import { perftools } from '../../src/profiling/proto/profile';
 import type { ProfilingExtension } from '../../src/profiling/types';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
-import { CpuProfile } from '../../src/profiling/types';
 import { RandomIdGenerator } from '@opentelemetry/sdk-trace';
 import { emptyResource } from '@opentelemetry/resources';
 
@@ -66,8 +68,9 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
     cleanEnvironment();
   });
 
-  it('is possible to collect snapshot cpu profiles', async (t) => {
+  it('exports the effective sampling period for each window of an active snapshot', async (t) => {
     process.env.SPLUNK_SNAPSHOT_PROFILER_ENABLED = 'true';
+    process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '1';
 
     start({
       serviceName: 'snapshot-test',
@@ -76,20 +79,39 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
     const profiler = snapshotProfiler();
     assert.ok(profiler);
 
-    // Wait for the exporter to be set up at next event loop.
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    const exporter = profiler.exporter;
 
-    const exporter = profiler.exporter!;
+    const logExporter = new InMemoryLogRecordExporter();
+    t.mock.method(exporter, '_getExporter', () => logExporter);
+    const send = t.mock.method(exporter, 'send');
+    const matchingTraceId = Buffer.from(TRACE_ID, 'hex');
 
-    let sendResolve: (value: CpuProfile) => void;
+    async function collectAndCheckPeriod(expectedMs: number) {
+      const index = send.mock.callCount();
+      mock.timers.tick(30_000);
+      assert.equal(send.mock.callCount(), index + 1);
+      const call = send.mock.calls[index];
+      const [profile] = call.arguments;
+      assert.ok(profile.stacktraces.length > 0);
+      assert.ok(
+        profile.stacktraces.every((s) => s.traceId?.equals(matchingTraceId))
+      );
 
-    const sendPromise = new Promise<CpuProfile>((resolve) => {
-      sendResolve = resolve;
-    });
-
-    t.mock.method(exporter, 'send', async (cpuProfile: CpuProfile) => {
-      sendResolve(cpuProfile);
-    });
+      await call.result;
+      const { body } = logExporter.getFinishedLogRecords()[index];
+      assert.ok(typeof body === 'string');
+      const pprof = perftools.profiles.Profile.decode(
+        gunzipSync(Buffer.from(body, 'base64'))
+      );
+      const periodKey = pprof.stringTable.indexOf('source.event.period');
+      assert.equal(pprof.sample.length, profile.stacktraces.length);
+      for (const sample of pprof.sample) {
+        const period = sample.label?.find(
+          (label) => Number(label.key) === periodKey
+        );
+        assert.equal(Number(period?.num), expectedMs);
+      }
+    }
 
     assert.deepStrictEqual(exporter._instrumentationSource, 'snapshot');
     const resource = exporter._resource;
@@ -118,6 +140,12 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
       spinMs(100);
     });
 
+    profiler.setSamplingInterval(10);
+    await collectAndCheckPeriod(1);
+
+    context.with(trace.setSpan(ROOT_CONTEXT, span), () => {
+      spinMs(100);
+    });
     span.end();
 
     const idGenerator = new RandomIdGenerator();
@@ -142,17 +170,11 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
 
     span2.end();
 
-    mock.timers.tick(31_000);
-
-    const profile = await sendPromise;
-
-    const matchingTraceIdBuffer = Buffer.from(TRACE_ID, 'hex');
-    assert.ok(
-      profile.stacktraces.every((st) =>
-        st.traceId.equals(matchingTraceIdBuffer)
-      )
-    );
-
+    // Interrupt collection drains the buffer without restarting its sampler.
+    const interrupt =
+      context['_getContextManager']() instanceof
+      V8InterruptProfilingContextManager;
+    await collectAndCheckPeriod(interrupt ? 1 : 10);
     await profiler.stop();
   });
 });
@@ -176,6 +198,53 @@ describe('snapshot profiler setActive', () => {
     );
   }
 
+  it('keeps each trace filter until its last snapshot root ends', (t) => {
+    const extension = {
+      ...noopExtension(),
+      getOrCreateCpuProfiler: () => 1,
+    };
+    const add = t.mock.method(extension, 'addTraceIdFilter', () => true);
+    const remove = t.mock.method(extension, 'removeTraceIdFilter');
+    const profiler = new SnapshotProfiler(
+      {
+        serviceName: 'test',
+        endpoint: 'http://localhost:4318',
+        resource: emptyResource(),
+        samplingIntervalMs: 1,
+        collectionIntervalMs: 30_000,
+        active: true,
+      },
+      extension
+    );
+    t.after(() => profiler.stop());
+    const { traceSnapshotBegin: begin, traceSnapshotEnd: end } =
+      profiler.processor;
+    const otherTrace = 'b'.repeat(32);
+    assert.ok(begin(TRACE_ID));
+    assert.ok(begin(TRACE_ID.toUpperCase()));
+    assert.ok(begin(otherTrace));
+    assert.equal(profiler.activeSnapshots, 3);
+    assert.deepEqual(
+      add.mock.calls.map((call) => call.arguments[1]),
+      [TRACE_ID, otherTrace]
+    );
+
+    end(TRACE_ID);
+    assert.equal(remove.mock.callCount(), 0);
+    end(otherTrace);
+    assert.equal(remove.mock.calls[0].arguments[1], otherTrace);
+    assert.equal(profiler.activeSnapshots, 1);
+    assert.equal(profiler.stopTimeout, undefined);
+
+    end(TRACE_ID.toUpperCase());
+    assert.deepEqual(
+      remove.mock.calls.map((call) => call.arguments[1]),
+      [otherTrace, TRACE_ID]
+    );
+    assert.equal(profiler.activeSnapshots, 0);
+    assert.ok(profiler.stopTimeout);
+  });
+
   it('removes the native trace-id filters for in-flight traces when turned off', () => {
     // Turning callgraphs off mid-trace must drop the native trace-id filters of
     // any in-flight traces. The handle is reused on the next setActive(true) and
@@ -187,22 +256,22 @@ describe('snapshot profiler setActive', () => {
       // Hand out a valid handle so begin records snapshots against it. The
       // constructor registers via getOrCreateCpuProfiler (reuse-by-name).
       getOrCreateCpuProfiler: () => 1,
+      addTraceIdFilter: () => true,
       removeTraceIdFilter: (_handle: number, traceId: string) => {
         removed.push(traceId);
       },
     };
-    // The constructor loads the extension itself; supply the spy so it owns a
-    // valid handle (the real native extension allows only one CPU profiler).
-    mock.method(profilingIndex, 'loadExtension', () => extension);
-
-    const profiler = new SnapshotProfiler({
-      serviceName: 'test',
-      endpoint: 'http://localhost:4318',
-      resource: emptyResource(),
-      samplingIntervalMs: 1,
-      collectionIntervalMs: 30_000,
-      active: true,
-    });
+    const profiler = new SnapshotProfiler(
+      {
+        serviceName: 'test',
+        endpoint: 'http://localhost:4318',
+        resource: emptyResource(),
+        samplingIntervalMs: 1,
+        collectionIntervalMs: 30_000,
+        active: true,
+      },
+      extension
+    );
 
     const tracer = trace.getTracer('test');
     const traceA = 'aaaabbbbccccddddeeeeffff11112222';
@@ -233,20 +302,22 @@ describe('snapshot profiler setActive', () => {
     const extension: ProfilingExtension = {
       ...noopExtension(),
       getOrCreateCpuProfiler: () => 1,
+      addTraceIdFilter: () => true,
       removeTraceIdFilter: (_handle: number, traceId: string) => {
         removed.push(traceId);
       },
     };
-    mock.method(profilingIndex, 'loadExtension', () => extension);
-
-    const profiler = new SnapshotProfiler({
-      serviceName: 'test',
-      endpoint: 'http://localhost:4318',
-      resource: emptyResource(),
-      samplingIntervalMs: 1,
-      collectionIntervalMs: 30_000,
-      active: true,
-    });
+    const profiler = new SnapshotProfiler(
+      {
+        serviceName: 'test',
+        endpoint: 'http://localhost:4318',
+        resource: emptyResource(),
+        samplingIntervalMs: 1,
+        collectionIntervalMs: 30_000,
+        active: true,
+      },
+      extension
+    );
 
     const tracer = trace.getTracer('test');
     const traceA = 'aaaabbbbccccddddeeeeffff11112222';
@@ -265,60 +336,34 @@ describe('snapshot profiler setActive', () => {
     assert.deepStrictEqual(removed.sort(), [traceB, traceA].sort());
   });
 
-  it('reconfigures the native profiler on a sampling interval change but defers the exporter period', async () => {
-    // Remote config can change the callgraphs sampling interval at runtime. The
-    // span processor is immutable, so the interval is re-applied in place via
-    // getOrCreateCpuProfiler. The exporter's reported period must NOT change until
-    // the next fresh native start, so a mid-collection profile is never
-    // serialized with a period its samples did not use. A no-op change must not
-    // reconfigure at all.
+  it('reconfigures the native profiler only when the sampling interval changes', async () => {
     const configured: number[] = [];
+    const collectionIntervalMs = 4_500;
     const extension: ProfilingExtension = {
       ...noopExtension(),
       getOrCreateCpuProfiler: (options) => {
+        assert.equal(options.collectionIntervalMs, collectionIntervalMs);
         configured.push(options.samplingIntervalMicroseconds);
         return 1;
       },
     };
-    mock.method(profilingIndex, 'loadExtension', () => extension);
-
-    const profiler = new SnapshotProfiler({
-      serviceName: 'test',
-      endpoint: 'http://localhost:4318',
-      resource: emptyResource(),
-      samplingIntervalMs: 1,
-      collectionIntervalMs: 30_000,
-      active: true,
-    });
-
-    // Constructor registers once at the initial 1ms interval.
-    assert.deepStrictEqual(configured, [1_000]);
-
-    // Let the exporter be created (setImmediate in the constructor).
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.ok(profiler.exporter);
-    assert.strictEqual(profiler.exporter._callstackInterval, 1);
-
-    profiler.setSamplingInterval(5);
-    // Native profiler reconfigured immediately...
-    assert.deepStrictEqual(configured, [1_000, 5_000]);
-    // ...but the exporter period stays at the old value until a fresh start.
-    assert.strictEqual(profiler.exporter._callstackInterval, 1);
-
-    // A no-op change (same interval) does not reconfigure.
-    profiler.setSamplingInterval(5);
-    assert.deepStrictEqual(configured, [1_000, 5_000]);
-
-    // Beginning a snapshot from a fully-stopped profiler is a fresh native
-    // start: the exporter period is synced to the pending interval here.
-    const ctx = highestVolumeContext(
-      'aaaabbbbccccddddeeeeffff11112222',
-      'aaaabbbbcccc0001'
+    const profiler = new SnapshotProfiler(
+      {
+        serviceName: 'test',
+        endpoint: 'http://localhost:4318',
+        resource: emptyResource(),
+        samplingIntervalMs: 1,
+        collectionIntervalMs,
+        active: true,
+      },
+      extension
     );
-    const tracer = trace.getTracer('test');
-    const span = tracer.startSpan('child', undefined, ctx) as SdkSpan;
-    profiler.processor.onStart(span, ctx);
-    assert.strictEqual(profiler.exporter._callstackInterval, 5);
+
+    assert.deepStrictEqual(configured, [1_000]);
+    profiler.setSamplingInterval(5);
+    assert.deepStrictEqual(configured, [1_000, 5_000]);
+    profiler.setSamplingInterval(5);
+    assert.deepStrictEqual(configured, [1_000, 5_000]);
 
     await profiler.stop();
   });

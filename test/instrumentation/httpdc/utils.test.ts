@@ -65,7 +65,7 @@ import {
 } from '../../../src/instrumentations/httpdc/semconv';
 import * as utils from '../../../src/instrumentations/httpdc/utils';
 import { RPCType, setRPCMetadata } from '@opentelemetry/core';
-import { AsyncHooksContextManager } from '@opentelemetry/context-async-hooks';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { SemconvStability } from '@opentelemetry/instrumentation';
 import type { ClientRequest } from 'http';
 
@@ -229,7 +229,9 @@ describe('Utility', () => {
 
   describe('getIncomingRequestAttributesOnResponse()', () => {
     it('should correctly parse the middleware stack if present', async () => {
-      context.setGlobalContextManager(new AsyncHooksContextManager().enable());
+      context.setGlobalContextManager(
+        new AsyncLocalStorageContextManager().enable()
+      );
       const request = {
         socket: {},
       } as IncomingMessage;

@@ -152,6 +152,7 @@ The following config options can be set by passing them as tracing arguments to 
 | Environment variable<br>``start()`` argument           | Default value           | Support | Notes
 | --------------------------------------------------------------- | ----------------------- | ------- | ---
 | `SPLUNK_PROFILER_ENABLED`                                       | `false`                 | Experimental | Enable continuous profiling.
+| `SPLUNK_PROFILER_CONTEXT_SAMPLER`                                | Automatic               | Experimental | Select `compatibility`, `v8_interrupt`, or `signal` for continuous and snapshot profiling. By default, Node.js versions below 24 use `compatibility`. Node.js 24+ uses `signal` where supported and `v8_interrupt` elsewhere, including Windows and macOS. An unsupported `signal` override falls back to the runtime default. Values are case-insensitive. An invalid value or sampler initialization failure logs an error. The application and tracing continue to start.
 | `SPLUNK_PROFILER_MEMORY_ENABLED`<br>`profiling.memoryProfilingEnabled` | `false`          | Experimental | Enable continuous memory profiling.
 | `SPLUNK_PROFILER_LOGS_ENDPOINT`<br>`endpoint`                   | `http://localhost:4318` | Experimental | The OTLP logs receiver endpoint used for profiling data.
 | `OTEL_SERVICE_NAME`<br>`serviceName`                            | `unnamed-node-service`  | Stable  | Service name of the application.
