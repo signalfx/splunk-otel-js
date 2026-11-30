@@ -37,12 +37,13 @@ import {
 import { VOLUME_BAGGAGE_KEY } from '../../src/tracing/snapshots/SnapshotPropagator';
 import { start } from '../../src';
 import { cleanEnvironment, spinMs } from '../utils';
+import { getEffectiveState } from '../../src/opamp/effective-state';
 import {
+  setSnapshotProfilingActive,
   SnapshotProfiler,
   snapshotProfiler,
 } from '../../src/tracing/snapshots/Snapshots';
 import { noopExtension } from '../../src/profiling';
-import { V8InterruptProfilingContextManager } from '../../src/profiling/V8InterruptProfilingContextManager';
 import { perftools } from '../../src/profiling/proto/profile';
 import type { ProfilingExtension } from '../../src/profiling/types';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
@@ -70,7 +71,7 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
 
   it('exports the effective sampling period for each window of an active snapshot', async (t) => {
     process.env.SPLUNK_SNAPSHOT_PROFILER_ENABLED = 'true';
-    process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '1';
+    process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '2';
 
     start({
       serviceName: 'snapshot-test',
@@ -78,6 +79,10 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
 
     const profiler = snapshotProfiler();
     assert.ok(profiler);
+    t.after(() => profiler.stop());
+    assert.equal(getEffectiveState().snapshotSamplingInterval, 2);
+    setSnapshotProfilingActive(true, 1);
+    assert.equal(getEffectiveState().snapshotSamplingInterval, 1);
 
     const exporter = profiler.exporter;
 
@@ -140,8 +145,16 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
       spinMs(100);
     });
 
-    profiler.setSamplingInterval(10);
+    setSnapshotProfilingActive(true, 5);
+    setSnapshotProfilingActive(true, 10);
+    assert.equal(getEffectiveState().snapshotSamplingInterval, 1);
     await collectAndCheckPeriod(1);
+    assert.equal(getEffectiveState().snapshotSamplingInterval, 10);
+
+    context.with(trace.setSpan(ROOT_CONTEXT, span), () => {
+      spinMs(100);
+    });
+    await collectAndCheckPeriod(10);
 
     context.with(trace.setSpan(ROOT_CONTEXT, span), () => {
       spinMs(100);
@@ -170,12 +183,15 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
 
     span2.end();
 
-    // Interrupt collection drains the buffer without restarting its sampler.
-    const interrupt =
-      context['_getContextManager']() instanceof
-      V8InterruptProfilingContextManager;
-    await collectAndCheckPeriod(interrupt ? 1 : 10);
-    await profiler.stop();
+    await collectAndCheckPeriod(10);
+
+    // The native profiler is still running during the linger period.
+    setSnapshotProfilingActive(true, 20);
+    assert.equal(getEffectiveState().snapshotSamplingInterval, 10);
+    const exportCount = send.mock.callCount();
+    mock.timers.tick(30_000);
+    assert.equal(send.mock.callCount(), exportCount);
+    assert.equal(getEffectiveState().snapshotSamplingInterval, 20);
   });
 });
 

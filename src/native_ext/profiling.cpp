@@ -516,6 +516,20 @@ NAN_METHOD(GetOrCreateCpuProfiler) {
   info.GetReturnValue().Set(profiling->handle);
 }
 
+NAN_METHOD(GetSamplingInterval) {
+  if (!info[0]->IsInt32()) {
+    return;
+  }
+  const auto *profiling =
+      GetProfilingByHandle(info[0].As<v8::Int32>()->Value());
+  if (profiling) {
+    const int32_t micros = profiling->running
+                               ? profiling->activeSamplingIntervalMicros
+                               : profiling->samplingIntervalMicros;
+    info.GetReturnValue().Set(micros);
+  }
+}
+
 NAN_METHOD(StartCpuProfiler) {
   auto handle = Nan::To<int32_t>(info[0]).ToChecked();
 
@@ -1111,6 +1125,8 @@ void Initialize(v8::Local<v8::Object> target) {
     Nan::GetFunction(Nan::New<v8::FunctionTemplate>(GetOrCreateCpuProfiler))
       .ToLocalChecked());
 
+  Nan::SetMethod(profilingModule, "getSamplingIntervalMicroseconds",
+                 GetSamplingInterval);
   Nan::Set(profilingModule, Nan::New("startCpuProfiler").ToLocalChecked(),
            Nan::GetFunction(Nan::New<v8::FunctionTemplate>(StartCpuProfiler))
                .ToLocalChecked());

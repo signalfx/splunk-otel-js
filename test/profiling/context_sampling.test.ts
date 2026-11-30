@@ -422,7 +422,7 @@ describe(
       assertSamples(extension.stop(handle)!, 'afterHandleRestart', secondSpan);
     });
 
-    it('applies a running profiler interval change only after restart', () => {
+    it('applies a running profiler interval change at collection', () => {
       const name = 'context-sampling-reconfigure';
       const handle = start({ name, samplingIntervalMicroseconds: 1000 });
       assert.equal(
@@ -438,16 +438,18 @@ describe(
       const collected = extension.collect(handle)!;
       assert.equal(collected.samplingIntervalMicroseconds, 1_000);
       assertSamples(collected, 'currentIntervalUnchanged', firstSpan);
-      assert.equal(extension.stop(handle)!.samplingIntervalMicroseconds, 1_000);
 
-      assert.equal(extension.startCpuProfiler(handle), true);
       manager.with(firstContext, spin);
-      const restarted = extension.stop(handle)!;
-      assert.equal(restarted.samplingIntervalMicroseconds, 1_000_000);
+      const slow = extension.collect(handle)!;
+      assert.equal(slow.samplingIntervalMicroseconds, 1_000_000);
       assert.equal(
-        restarted.stacktraces.length,
+        slow.stacktraces.length,
         0,
-        'The restarted 1 s sampler must not sample a 75 ms window'
+        'The 1 s sampler must not sample a 75 ms window'
+      );
+      assert.equal(
+        extension.stop(handle)!.samplingIntervalMicroseconds,
+        1_000_000
       );
 
       assert.equal(
@@ -461,19 +463,43 @@ describe(
       manager.with(secondContext, function updatedStoppedInterval() {
         spin();
       });
-      assertSamples(
-        extension.stop(handle)!,
-        'updatedStoppedInterval',
-        secondSpan
+      const fast = extension.stop(handle)!;
+      assert.equal(fast.samplingIntervalMicroseconds, 1_000);
+      assertSamples(fast, 'updatedStoppedInterval', secondSpan);
+    });
+
+    it('wakes the requester for a shorter interval after an empty collection', () => {
+      const name = 'context-sampling-shorter-interval';
+      const handle = start({ name, samplingIntervalMicroseconds: 5_000_000 });
+      assert.equal(
+        extension.getOrCreateCpuProfiler({
+          name,
+          samplingIntervalMicroseconds: 1_000,
+        }),
+        handle
       );
+      const empty = extension.collect(handle)!;
+      assert.equal(empty.samplingIntervalMicroseconds, 5_000_000);
+      assert.equal(empty.stacktraces.length, 0);
+
+      manager.with(firstContext, function afterShorterInterval() {
+        spin();
+      });
+      const fast = extension.stop(handle)!;
+      assert.equal(fast.samplingIntervalMicroseconds, 1_000);
+      assertSamples(fast, 'afterShorterInterval', firstSpan);
     });
 
     it('applies a 1 ms minimum sampling interval on Windows', () => {
       for (const requested of [1, 999, 1_000, 2_000]) {
         const handle = start({ samplingIntervalMicroseconds: requested });
-        const profile = extension.stop(handle)!;
         const expected =
           process.platform === 'win32' ? Math.max(1_000, requested) : requested;
+        assert.equal(
+          extension.getSamplingIntervalMicroseconds!(handle),
+          expected
+        );
+        const profile = extension.stop(handle)!;
         assert.equal(profile.samplingIntervalMicroseconds, expected);
       }
     });

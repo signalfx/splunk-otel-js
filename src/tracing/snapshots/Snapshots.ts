@@ -110,7 +110,9 @@ export class SnapshotProfiler {
           return this._skipSnapshot('Unable to add the trace ID filter.');
         }
         try {
-          this.extension.startCpuProfiler(this.profilerHandle);
+          if (this.extension.startCpuProfiler(this.profilerHandle)) {
+            this._recordEffectiveSamplingInterval(this._samplingIntervalMs);
+          }
         } catch (error) {
           if (rootCount === 0) this._removeFilter(traceId);
           return this._skipSnapshot(error);
@@ -197,8 +199,14 @@ export class SnapshotProfiler {
   private async _collectAndExport(action: 'collect' | 'stop') {
     try {
       const profile = this.extension[action](this.profilerHandle);
-      if (profile && profile.stacktraces.length > 0)
-        await this.exporter.send(profile);
+      if (profile) {
+        this._recordEffectiveSamplingInterval(
+          action === 'stop'
+            ? this._samplingIntervalMs
+            : profile.samplingIntervalMicroseconds / 1_000
+        );
+        if (profile.stacktraces.length > 0) await this.exporter.send(profile);
+      }
     } catch (error) {
       logProfilingError(
         `Unable to ${action} and export the snapshot profile.`,
@@ -237,7 +245,21 @@ export class SnapshotProfiler {
     }
   }
 
-  // The native sampler reports which interval it used for each recording.
+  get effectiveSamplingIntervalMs(): number | undefined {
+    const micros = this.extension.getSamplingIntervalMicroseconds?.(
+      this.profilerHandle
+    );
+    return micros === undefined ? undefined : micros / 1_000;
+  }
+
+  private _recordEffectiveSamplingInterval(fallbackMs?: number) {
+    if (profiler !== this) return;
+    const interval = this.effectiveSamplingIntervalMs ?? fallbackMs;
+    if (interval !== undefined && Number.isFinite(interval)) {
+      recordEffectiveState({ snapshotSamplingInterval: interval });
+    }
+  }
+
   setSamplingInterval(samplingIntervalMs: number) {
     if (this._samplingIntervalMs === samplingIntervalMs) {
       return;
@@ -247,6 +269,11 @@ export class SnapshotProfiler {
       nativeSnapshotOptions(samplingIntervalMs, this._collectionIntervalMs)
     );
     this._samplingIntervalMs = samplingIntervalMs;
+    // Older addons only expose the actual recording interval at collection.
+    const idle = this.activeSnapshots === 0 && this.stopTimeout === undefined;
+    this._recordEffectiveSamplingInterval(
+      idle ? samplingIntervalMs : undefined
+    );
   }
 }
 
@@ -288,7 +315,8 @@ export function startSnapshotProfiling(options: StartSnapshotProfilingOptions) {
 
   recordEffectiveState({
     snapshotProfilerEnabled: isSnapshotProfilingActive(),
-    snapshotSamplingInterval: samplingIntervalMs,
+    snapshotSamplingInterval:
+      profiler?.effectiveSamplingIntervalMs ?? samplingIntervalMs,
   });
 }
 
@@ -307,7 +335,6 @@ export function setSnapshotProfilingActive(
   // Configure the interval before enabling the next snapshot.
   if (typeof samplingIntervalMs === 'number' && samplingIntervalMs > 0) {
     profiler.setSamplingInterval(samplingIntervalMs);
-    recordEffectiveState({ snapshotSamplingInterval: samplingIntervalMs });
   }
 
   profiler.setActive(active);

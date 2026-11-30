@@ -763,6 +763,15 @@ NAN_METHOD(GetOrCreateProfiler) {
   info.GetReturnValue().Set(GetOrCreate(options, true));
 }
 
+NAN_METHOD(GetSamplingInterval) {
+  const auto *profiler = FindHandle(info);
+  if (profiler) {
+    const auto &schedule =
+        profiler->running ? profiler->activeSchedule : profiler->schedule;
+    info.GetReturnValue().Set(schedule.intervalMicros);
+  }
+}
+
 NAN_METHOD(StartProfiler) {
   Options options;
   if (!ReadOptions(info, &options)) return;
@@ -978,6 +987,7 @@ NAN_METHOD(Unsupported) {
 #define SetContextStorage Unsupported
 #define ClearContextStorage Unsupported
 #define GetOrCreateProfiler Unsupported
+#define GetSamplingInterval Unsupported
 #define StartProfiler Unsupported
 #define StartCpuProfiler Unsupported
 #define Collect Unsupported
@@ -1014,6 +1024,7 @@ void Initialize(v8::Local<v8::Object> target) {
   Method(sampler, "clearContextStorage", ClearContextStorage);
   Method(sampler, "registerContext", RegisterContext);
   Method(sampler, "getOrCreateCpuProfiler", GetOrCreateProfiler);
+  Method(sampler, "getSamplingIntervalMicroseconds", GetSamplingInterval);
   Method(sampler, "startCpuProfiler", StartCpuProfiler);
   Method(sampler, "start", StartProfiler);
   Method(sampler, "collect", Collect);

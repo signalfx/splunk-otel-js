@@ -372,7 +372,7 @@ void RequestSamples(void *) {
   uv_mutex_unlock(&state.mutex);
 }
 
-void UpdateInterval() {
+void UpdateRequesterInterval() {
   uint64_t interval = 0;
   for (size_t i = 0; i < state.profilerCount; i++) {
     const auto *profiler = state.profilers[i];
@@ -384,8 +384,10 @@ void UpdateInterval() {
     }
   }
   uv_mutex_lock(&state.mutex);
-  state.intervalNanos = interval;
-  uv_cond_signal(&state.condition);
+  if (state.intervalNanos != interval) {
+    state.intervalNanos = interval;
+    uv_cond_signal(&state.condition);
+  }
   uv_mutex_unlock(&state.mutex);
 }
 
@@ -530,8 +532,7 @@ int GetOrCreate(const Options &options, bool allowRunningUpdate) {
         Nan::ThrowError("Context sampler: profiler already running.");
         return -1;
       }
-      // Reconfiguration affects the next start, including when snapshots
-      // request a new interval while an existing collection is in flight.
+      // The current recording keeps its interval until collection.
       profiler->interval = options.interval;
       profiler->filtered = options.filtered;
       return static_cast<int>(i);
@@ -588,6 +589,12 @@ void ResetPeriod(Profiler *profiler) {
   profiler->wallStartTime = MicroSecondsSinceEpoch() * 1000;
 }
 
+void ApplySamplingInterval(Profiler *profiler) {
+  profiler->activeInterval = profiler->interval;
+  profiler->nextSample = profiler->startTime + profiler->activeInterval;
+  UpdateRequesterInterval();
+}
+
 bool Start(Profiler *profiler) {
   if (state.storage.IsEmpty()) {
     Nan::ThrowError(
@@ -603,11 +610,9 @@ bool Start(Profiler *profiler) {
     state.threadStarted = true;
   }
   ResetPeriod(profiler);
-  profiler->activeInterval = profiler->interval;
   profiler->activeFiltered = profiler->filtered;
-  profiler->nextSample = profiler->startTime + profiler->interval;
   profiler->running = true;
-  UpdateInterval();
+  ApplySamplingInterval(profiler);
   return true;
 }
 
@@ -615,6 +620,15 @@ NAN_METHOD(GetOrCreateProfiler) {
   Options options;
   if (ReadOptions(info, &options)) {
     info.GetReturnValue().Set(GetOrCreate(options, true));
+  }
+}
+
+NAN_METHOD(GetSamplingInterval) {
+  const auto *profiler = FindHandle(info);
+  if (profiler) {
+    const auto nanos =
+        profiler->running ? profiler->activeInterval : profiler->interval;
+    info.GetReturnValue().Set(static_cast<int32_t>(nanos / 1000));
   }
 }
 
@@ -684,6 +698,9 @@ v8::Local<v8::Object> TakeProfile(Profiler *profiler) {
   Set(result, "droppedSamples",
       Nan::New(static_cast<double>(profiler->droppedSamples)));
   ResetPeriod(profiler);
+  if (profiler->running && profiler->interval != profiler->activeInterval) {
+    ApplySamplingInterval(profiler);
+  }
   Set(result, "profilerStartDuration", Nan::New(0));
   Set(result, "profilerStopDuration", Nan::New(0));
   Set(result, "profilerProcessingStepDuration",
@@ -708,7 +725,7 @@ NAN_METHOD(Stop) {
     return;
   }
   profiler->running = false;
-  UpdateInterval();
+  UpdateRequesterInterval();
   info.GetReturnValue().Set(TakeProfile(profiler));
 }
 
@@ -750,6 +767,7 @@ void Initialize(v8::Local<v8::Object> target) {
   auto sampler = Nan::New<v8::Object>();
   Method(sampler, "setContextStorage", SetContextStorage);
   Method(sampler, "getOrCreateCpuProfiler", GetOrCreateProfiler);
+  Method(sampler, "getSamplingIntervalMicroseconds", GetSamplingInterval);
   Method(sampler, "startCpuProfiler", StartCpuProfiler);
   Method(sampler, "start", StartProfiler);
   Method(sampler, "collect", Collect);
