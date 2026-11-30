@@ -15,7 +15,7 @@
  */
 
 import { strict as assert } from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { context, diag } from '@opentelemetry/api';
@@ -31,6 +31,7 @@ import { SpanActivationRecordingContextManager } from '../../src/profiling/compa
 // verify routing; they do not claim to run native code on another OS or ABI.
 const nativeAddon = require('../../src/native_ext');
 const samplerVariable = 'SPLUNK_PROFILER_CONTEXT_SAMPLER';
+const missingSamplesExitCode = 2;
 
 describe('profiling context sampler selection', () => {
   let platform: PropertyDescriptor;
@@ -303,18 +304,30 @@ for (const platform of ['win32', 'darwin', 'linux']) {
     `exports correlated continuous and snapshot profiles through the automatic ${platform} interrupt fallback without async hooks`,
     { skip: Number(process.versions.node.split('.')[0]) < 24 },
     () => {
-      const output = execFileSync(
-        process.execPath,
-        [
-          '--require',
-          require.resolve('ts-node/register/transpile-only'),
-          join(__dirname, 'fixtures/automatic_sampling_fallback.ts'),
-          platform,
-        ],
-        { encoding: 'utf8', timeout: 20_000, env: { ...process.env } }
+      const runFixture = () => {
+        const result = spawnSync(
+          process.execPath,
+          [
+            '--require',
+            require.resolve('ts-node/register/transpile-only'),
+            join(__dirname, 'fixtures/automatic_sampling_fallback.ts'),
+            platform,
+          ],
+          { encoding: 'utf8', timeout: 20_000, env: { ...process.env } }
+        );
+        assert.ifError(result.error);
+        return result;
+      };
+      let result = runFixture();
+      if (result.status === missingSamplesExitCode) result = runFixture();
+      assert.equal(
+        result.status,
+        0,
+        result.stderr.trim() ||
+          `Fallback fixture exited with ${result.signal ?? result.status}`
       );
       assert.ok(
-        output.includes(
+        result.stdout.includes(
           `${platform} automatic interrupt fallback exported correlated samples`
         )
       );

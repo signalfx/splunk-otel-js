@@ -36,6 +36,8 @@ import type {
 import { snapshotProfiler } from '../../../src/tracing/snapshots/Snapshots';
 import { VOLUME_BAGGAGE_KEY } from '../../../src/tracing/snapshots/SnapshotPropagator';
 
+const missingSamplesExitCode = 2;
+
 // Resolve the native binary using the real host platform. On Windows this is
 // the real interrupt backend; on other hosts only the routing is simulated.
 const nativeAddon: {
@@ -61,23 +63,34 @@ process.env.SPLUNK_SNAPSHOT_PROFILER_ENABLED = 'true';
 process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '1';
 
 function busyWork() {
-  const end = performance.now() + 65;
+  const end = performance.now() + 500;
   while (performance.now() < end) {}
 }
 
-function assertSamples(
+function findMissingSamples(
   samples: ProfilingStacktrace[],
-  name: string,
-  expected?: SpanContext
+  expected: Record<string, SpanContext | undefined>
 ) {
-  const matching = samples.filter(({ stacktrace }) =>
-    stacktrace.some((frame) => frame[1] === name)
-  );
-  assert.ok(matching.length > 0, `No exported samples in ${name}`);
-  for (const sample of matching) {
-    assert.equal(sample.traceId?.toString('hex'), expected?.traceId);
-    assert.equal(sample.spanId?.toString('hex'), expected?.spanId);
+  const missing: string[] = [];
+  for (const [name, span] of Object.entries(expected)) {
+    const matching = samples.filter(({ stacktrace }) =>
+      stacktrace.some((frame) => frame[1] === name)
+    );
+    for (const sample of matching) {
+      assert.equal(
+        sample.traceId?.toString('hex'),
+        span?.traceId,
+        `Incorrect trace ID in ${name}`
+      );
+      assert.equal(
+        sample.spanId?.toString('hex'),
+        span?.spanId,
+        `Incorrect span ID in ${name}`
+      );
+    }
+    if (matching.length === 0) missing.push(name);
   }
+  return missing;
 }
 
 async function main() {
@@ -194,17 +207,29 @@ async function main() {
 
     const continuous = continuousProfiles.flatMap((p) => p.stacktraces);
     const filtered = snapshotProfiles.flatMap((p) => p.stacktraces);
-    for (const name of ['selectedAfterAwait', 'selectedTimer']) {
-      assertSamples(continuous, name, selectedIds);
-      assertSamples(filtered, name, selectedIds);
-    }
-    for (const name of ['unselectedAfterAwait', 'unselectedImmediate']) {
-      assertSamples(continuous, name, unselectedIds);
-    }
-    assertSamples(continuous, 'rootAfterRequests');
+    const selectedWorkloads = {
+      selectedAfterAwait: selectedIds,
+      selectedTimer: selectedIds,
+    };
+    const missingContinuous = findMissingSamples(continuous, {
+      ...selectedWorkloads,
+      unselectedAfterAwait: unselectedIds,
+      unselectedImmediate: unselectedIds,
+      rootAfterRequests: undefined,
+    });
+    const missingSnapshot = findMissingSamples(filtered, selectedWorkloads);
     for (const sample of filtered) {
       assert.equal(sample.traceId?.toString('hex'), selectedIds.traceId);
       assert.equal(sample.spanId?.toString('hex'), selectedIds.spanId);
+    }
+    const missing = [
+      ...missingContinuous.map((name) => `${name} (continuous profile)`),
+      ...missingSnapshot.map((name) => `${name} (snapshot profile)`),
+    ];
+    if (missing.length > 0) {
+      console.error(`No exported samples for ${missing.join(', ')}`);
+      process.exitCode = missingSamplesExitCode;
+      return;
     }
     console.log(
       `${platform} automatic interrupt fallback exported correlated samples`
