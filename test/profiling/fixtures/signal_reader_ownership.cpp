@@ -4,12 +4,24 @@
  */
 #include "signal_context_reader.h"
 #include <node.h>
-#include <ucontext.h>
 
 namespace {
 namespace Reader = Splunk::SignalContextReader;
-int stackProbes = 0;
-bool returnFrame = false;
+
+struct GCReads {
+  uint32_t beforeNestedGC = UINT32_MAX;
+  uint32_t afterNestedGC = UINT32_MAX;
+  uint32_t prologueToken = 0;
+};
+
+void ReadDuringGC(v8::Isolate *isolate, v8::GCType, v8::GCCallbackFlags, void *data) {
+  auto *reads = static_cast<GCReads *>(data);
+  if (reads->beforeNestedGC != UINT32_MAX) return;
+  reads->beforeNestedGC = Reader::ReadSignalSafe();
+  reads->prologueToken = Reader::ReadAtGCStart();
+  isolate->LowMemoryNotification();
+  reads->afterNestedGC = Reader::ReadSignalSafe();
+}
 
 void CheckOwnership(const v8::FunctionCallbackInfo<v8::Value> &args) {
   auto *isolate = args.GetIsolate();
@@ -20,40 +32,34 @@ void CheckOwnership(const v8::FunctionCallbackInfo<v8::Value> &args) {
     return;
   }
 
-  ucontext_t context{};
-  stackProbes = 0;
   isolate->Exit(); // Still locked by this thread.
-  Reader::ReadSignalSafe(&context);
-  const int afterExit = stackProbes;
+  const uint32_t afterExit = Reader::ReadSignalSafe();
   isolate->Enter();
 
+  uint32_t whileUnlocked;
   {
     v8::Unlocker unlock(isolate); // Still current on this thread.
-    Reader::ReadSignalSafe(&context);
+    whileUnlocked = Reader::ReadSignalSafe();
   }
-  const int whileUnlocked = stackProbes - afterExit;
 
-  returnFrame = true;
-  const auto token = Reader::ReadSignalSafe(&context);
-  returnFrame = false;
+  // This independent embedder callback runs without the sampler's GC cache.
+  GCReads gc;
+  isolate->AddGCPrologueCallback(ReadDuringGC, &gc);
+  isolate->LowMemoryNotification();
+  isolate->RemoveGCPrologueCallback(ReadDuringGC, &gc);
+  const auto restoredToken = Reader::ReadSignalSafe();
   Reader::Reset();
 
   v8::Local<v8::Value> results[] = {
-      v8::Integer::New(isolate, afterExit),
-      v8::Integer::New(isolate, whileUnlocked),
-      v8::Integer::New(isolate, stackProbes),
-      v8::Integer::NewFromUnsigned(isolate, token)};
-  args.GetReturnValue().Set(v8::Array::New(isolate, results, 4));
+      v8::Integer::NewFromUnsigned(isolate, afterExit),
+      v8::Integer::NewFromUnsigned(isolate, whileUnlocked),
+      v8::Integer::NewFromUnsigned(isolate, gc.beforeNestedGC),
+      v8::Integer::NewFromUnsigned(isolate, gc.afterNestedGC),
+      v8::Integer::NewFromUnsigned(isolate, gc.prologueToken),
+      v8::Integer::NewFromUnsigned(isolate, restoredToken)};
+  args.GetReturnValue().Set(v8::Array::New(isolate, results, 6));
 }
 } // namespace
-
-// The test links the reader to this probe. It only supplies a frame for the
-// final lookup, when the thread owns the isolate again.
-void v8::Isolate::GetStackSample(const v8::RegisterState &, void **, size_t,
-                                 v8::SampleInfo *sample) {
-  ++stackProbes;
-  sample->frames_count = returnFrame ? 1 : 0;
-}
 
 NODE_MODULE_INIT() {
   NODE_SET_METHOD(exports, "checkOwnership", CheckOwnership);

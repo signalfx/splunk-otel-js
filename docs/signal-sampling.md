@@ -52,6 +52,9 @@ the runtime’s fallback even for an explicit `signal` override.
 `(garbage collector)`, `(idle)`, and `(program)` stacks follow the same matching
 rule. During an observed GC, the handler uses the IDs of the span active at GC start.
 Allocations from other spans can also contribute to that collection.
+When the GC cache is inactive, the handler skips the span lookup if V8 has
+disabled JavaScript execution. This covers nested collections that V8 omits
+from its GC callbacks and can leave some native work without span IDs.
 
 Each CPU profile reports its effective `samplingIntervalMicroseconds`. The
 exporter writes `source.event.period` in whole milliseconds. Changing an active

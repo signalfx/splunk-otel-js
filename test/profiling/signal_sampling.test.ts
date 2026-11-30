@@ -110,7 +110,7 @@ it(
 );
 
 it(
-  'only probes a current, locked isolate and resumes after re-entry',
+  'reads the ALS token only with isolate ownership and skips live lookups during GC',
   { skip: !supported },
   (t) => {
     const nodeDir =
@@ -130,7 +130,7 @@ it(
         '-std=c++20',
         '-shared',
         '-fPIC',
-        '-fvisibility=hidden', // Keep the fixture's stack probe local to this addon.
+        '-fvisibility=hidden',
         `-I${headers}`,
         `-I${native}`,
         join(native, 'signal_context_reader.cpp'),
@@ -149,17 +149,23 @@ it(
     const { checkOwnership } = require(addon);
     const storage = new AsyncLocalStorage<number>();
     const token = 17;
-    const [afterExit, whileUnlocked, totalProbes, restoredToken] = storage.run(
-      token,
-      () => checkOwnership(storage)
-    );
-    assert.equal(afterExit, 0, 'Stack probes after exiting the isolate');
-    assert.equal(
+    const [
+      afterExit,
       whileUnlocked,
+      beforeNested,
+      afterNested,
+      atGCStart,
+      restoredToken,
+    ] = storage.run(token, () => checkOwnership(storage));
+    assert.equal(afterExit, 0, 'Token after exiting the isolate');
+    assert.equal(whileUnlocked, 0, 'Token while the isolate is unlocked');
+    assert.equal(beforeNested, 0, 'Live signal lookup in a GC prologue');
+    assert.equal(
+      afterNested,
       0,
-      'Stack probes while the isolate is unlocked'
+      'Live signal lookup after a nested collection'
     );
-    assert.equal(totalProbes, 1, 'One stack probe after regaining ownership');
+    assert.equal(atGCStart, token, 'GC prologue can still cache the token');
     assert.equal(restoredToken, token);
   }
 );

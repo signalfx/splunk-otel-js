@@ -203,13 +203,12 @@ void AfterGC(v8::Isolate *, v8::GCType, v8::GCCallbackFlags) {
   }
 }
 
-const TraceContext *ReadTraceContext(const State &current,
-                                     const void *signalContext) noexcept {
+const TraceContext *ReadTraceContext(const State &current) noexcept {
   GcPhase phase;
   __atomic_load(&current.gcPhase, &phase, __ATOMIC_ACQUIRE);
 
   if (phase == GcPhase::Inactive) {
-    return ResolveToken(current, SignalContextReader::ReadSignalSafe(signalContext));
+    return ResolveToken(current, SignalContextReader::ReadSignalSafe());
   }
 
   if (phase == GcPhase::WithSpan && SignalContextReader::OwnsRegisteredIsolate()) {
@@ -264,7 +263,7 @@ void HandleSignal(int signal, siginfo_t *info, void *signalContext) {
     }
 
     if (!contextRead) {
-      if (const auto *traceContext = ReadTraceContext(*current, signalContext)) {
+      if (const auto *traceContext = ReadTraceContext(*current)) {
         sample.traceContext = *traceContext;
         sample.hasContext = true;
       }

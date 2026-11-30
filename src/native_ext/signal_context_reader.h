@@ -23,9 +23,9 @@ bool OwnsRegisteredIsolate() noexcept;
 // The GC prologue runs before V8 starts moving objects.
 uint32_t ReadAtGCStart() noexcept;
 
-// Read the active ALS token using the sampled thread's SIGPROF ucontext.
+// Read the active ALS token on the interrupted isolate thread.
 // Zero means there is no token or the reader could not safely look it up.
-uint32_t ReadSignalSafe(const void *signalContext) noexcept;
+uint32_t ReadSignalSafe() noexcept;
 
 // Call on the isolate thread with sampling stopped or SIGPROF blocked.
 void Reset();

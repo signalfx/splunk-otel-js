@@ -5,9 +5,6 @@
 #include "signal_context_reader.h"
 #include "signal_sampling_compat.h"
 #include <stddef.h>
-#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
-#include <ucontext.h>
-#endif
 
 namespace Splunk {
 namespace SignalContextReader {
@@ -18,6 +15,7 @@ namespace {
 using Address = v8::internal::Address;
 using Internals = v8::internal::Internals;
 using ValueHelper = v8::internal::ValueHelper;
+using ExecutionScope = v8::Isolate::DisallowJavascriptExecutionScope;
 
 static_assert(sizeof(void *) == 8 && sizeof(Address) == 8,
               "Signal reader requires 64-bit pointers and slots");
@@ -205,6 +203,25 @@ uint32_t Lookup(Address frame, Address storage) noexcept {
 uint32_t CurrentToken() noexcept {
   return Lookup(CurrentAsyncContextFrameAddress(), StorageAddress());
 }
+
+// Heap::CollectGarbage holds DisallowJavascriptExecution across the entire
+// collection, including collections nested in another embedder's GC callback.
+// On the supported V8 versions CRASH_ON_FAILURE only saves, clears and restores
+// an isolate flag. The interrupted thread owns the isolate throughout.
+bool JavascriptExecutionAllowed(v8::Isolate *isolate) noexcept {
+  ExecutionScope scope(isolate, ExecutionScope::CRASH_ON_FAILURE);
+  // v8-isolate.h keeps the saved flag private. Verify this layout at startup
+  // with JS execution both allowed and disallowed before using it in SIGPROF.
+  struct Layout {
+    v8::Isolate *isolate;
+    ExecutionScope::OnFailure onFailure;
+    bool wasExecutionAllowed;
+  };
+  static_assert(sizeof(Layout) == sizeof(ExecutionScope),
+                "Unexpected V8 execution scope layout");
+  const auto *bytes = reinterpret_cast<const unsigned char *>(&scope);
+  return bytes[offsetof(Layout, wasExecutionAllowed)] == 1;
+}
 #endif
 
 bool Fail(const char **error, const char *message) {
@@ -234,6 +251,15 @@ bool Initialize(v8::Isolate *isolate, v8::Local<v8::Object> storage,
 
   if (!isolate->InContext()) {
     return Fail(error, "Signal sampling requires an active Node ALS frame");
+  }
+
+  // Sanity check the wasExecutionAllowed flag, so we don't run into problems at collect time.
+  const bool executionAllowed = JavascriptExecutionAllowed(isolate);
+  {
+    ExecutionScope noJs(isolate, ExecutionScope::CRASH_ON_FAILURE);
+    if (!executionAllowed || JavascriptExecutionAllowed(isolate)) {
+      return Fail(error, "V8 execution scope layout validation failed for signal sampling");
+    }
   }
 
   auto frame = CurrentAsyncContextFrameHandle(isolate);
@@ -269,8 +295,7 @@ bool Initialize(v8::Isolate *isolate, v8::Local<v8::Object> storage,
 
 bool OwnsRegisteredIsolate() noexcept {
 #if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
-  // A native callback can exit this isolate or release its lock. V8's own
-  // sampler also checks private thread state during archiving and restoration.
+  // A native callback can exit this isolate or release its lock.
   return IsInitialized() && registeredIsolate->IsCurrent() &&
          v8::Locker::IsLocked(registeredIsolate);
 #else
@@ -286,32 +311,11 @@ uint32_t ReadAtGCStart() noexcept {
 #endif
 }
 
-uint32_t ReadSignalSafe(const void *signalContext) noexcept {
+uint32_t ReadSignalSafe() noexcept {
 #if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
-  if (!OwnsRegisteredIsolate()) return 0;
-  const auto &machine =
-      static_cast<const ucontext_t *>(signalContext)->uc_mcontext;
-  v8::RegisterState registers;
-#if defined(__x86_64__)
-  registers.pc = reinterpret_cast<void *>(machine.gregs[REG_RIP]);
-  registers.sp = reinterpret_cast<void *>(machine.gregs[REG_RSP]);
-  registers.fp = reinterpret_cast<void *>(machine.gregs[REG_RBP]);
-#elif defined(__aarch64__)
-  registers.pc = reinterpret_cast<void *>(machine.pc);
-  registers.sp = reinterpret_cast<void *>(machine.sp);
-  registers.fp = reinterpret_cast<void *>(machine.regs[29]);
-  registers.lr = reinterpret_cast<void *>(machine.regs[30]);
-#else
-#error "Missing SIGPROF register mapping for this architecture"
-#endif
-
-  // Nested GC can bypass our callbacks. On the supported V8 builds, a GC in
-  // progress yields zero frames, so require a frame before reading the heap.
-  void *frame;
-  v8::SampleInfo sample{};
-  registeredIsolate->GetStackSample(registers, &frame, 1, &sample);
-  if (sample.frames_count == 0) return 0;
-
+  if (!OwnsRegisteredIsolate() || !JavascriptExecutionAllowed(registeredIsolate)) {
+    return 0;
+  }
   __atomic_signal_fence(__ATOMIC_ACQUIRE);
   return CurrentToken();
 #else
