@@ -209,14 +209,23 @@ bool AcceptsSample(const Profiler *profiler, const Sample &sample) {
           TraceIdSet::Contains(profiler->filters, sample.context));
 }
 
+bool AdvanceDeadlineIfDue(Profiler *profiler, int64_t timestamp) {
+  if (!profiler->running || timestamp < profiler->nextSample) {
+    return false;
+  }
+  // Skip missed ticks while keeping this profiler on its original schedule.
+  const int64_t elapsed = timestamp - profiler->nextSample;
+  const int64_t periods = elapsed / profiler->activeInterval + 1;
+  profiler->nextSample += periods * profiler->activeInterval;
+  return true;
+}
+
 void DropCapture(const Sample &sample) {
   for (size_t i = 0; i < state.profilerCount; i++) {
     auto *profiler = state.profilers[i];
-    if (profiler->running && sample.timestamp >= profiler->nextSample) {
-      profiler->nextSample = sample.timestamp + profiler->activeInterval;
-      if (AcceptsSample(profiler, sample)) {
-        profiler->droppedSamples++;
-      }
+    if (AdvanceDeadlineIfDue(profiler, sample.timestamp) &&
+        AcceptsSample(profiler, sample)) {
+      profiler->droppedSamples++;
     }
   }
 }
@@ -301,13 +310,8 @@ void Capture(v8::Isolate *isolate) {
   capture->byteSize = cursor;
   for (size_t i = 0; i < state.profilerCount; i++) {
     auto *profiler = state.profilers[i];
-    if (!profiler->running || timestamp < profiler->nextSample) {
-      continue;
-    }
-    // Do not backfill missed ticks. The timestamp belongs to the actual
-    // interrupt, not the requester's wakeup time.
-    profiler->nextSample = timestamp + profiler->activeInterval;
-    if (!AcceptsSample(profiler, *capture)) {
+    if (!AdvanceDeadlineIfDue(profiler, timestamp) ||
+        !AcceptsSample(profiler, *capture)) {
       continue;
     }
     if (profiler->sampleCount >= kMaxSamples ||

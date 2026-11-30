@@ -46,8 +46,8 @@ const secondSpan: SpanContext = {
 const firstContext = trace.setSpanContext(ROOT_CONTEXT, firstSpan);
 const secondContext = trace.setSpanContext(ROOT_CONTEXT, secondSpan);
 
-function spin() {
-  const end = performance.now() + 75;
+function spin(durationMs = 75) {
+  const end = performance.now() + durationMs;
   while (performance.now() < end) {}
 }
 
@@ -328,6 +328,29 @@ describe(
       assert.equal(extension.collect(fast), null);
       assert.ok(extension.stop(slow));
       assert.equal(extension.collect(slow), null);
+    });
+
+    it('preserves the 11 ms continuous sampling rate alongside 10 ms snapshots', () => {
+      const continuous = start({ samplingIntervalMicroseconds: 11_000 });
+      const snapshot = start({
+        samplingIntervalMicroseconds: 10_000,
+        onlyFilteredStacktraces: true,
+      });
+      assert.ok(extension.addTraceIdFilter(snapshot, firstSpan.traceId));
+      manager.with(firstContext, () => spin(600));
+
+      const snapshotCount = samplesIn(extension.stop(snapshot)!, 'spin').length;
+      const continuousCount = samplesIn(
+        extension.stop(continuous)!,
+        'spin'
+      ).length;
+      assert.ok(snapshotCount > 0, 'Expected samples in the selected trace');
+      // Allow for timer jitter around the expected 10/11 ratio. Scheduling
+      // from each capture cuts the continuous count to about half.
+      assert.ok(
+        continuousCount >= snapshotCount * 0.75,
+        `Captured ${continuousCount} continuous samples for ${snapshotCount} snapshot samples`
+      );
     });
 
     it('decides trace filtering when the sample is captured', () => {
