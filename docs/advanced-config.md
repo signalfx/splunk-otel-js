@@ -149,6 +149,11 @@ The following config options can be set by passing them as tracing arguments to 
 
 ### Profiling
 
+If your application or a dependency uses `SIGPROF` on Linux, set
+`SPLUNK_PROFILER_CONTEXT_SAMPLER=v8_interrupt` before starting Node.js 24 or
+later. Removing the last listener during signal sampling can terminate the
+process. [Applications that use SIGPROF](signal-sampling.md#applications-that-use-sigprof)
+
 | Environment variable<br>``start()`` argument           | Default value           | Support | Notes
 | --------------------------------------------------------------- | ----------------------- | ------- | ---
 | `SPLUNK_PROFILER_ENABLED`                                       | `false`                 | Experimental | Enable continuous profiling.

@@ -90,14 +90,6 @@ struct SamplingSchedule {
   uint64_t bufferedWindowMicros;
 };
 
-uint64_t ExpectedTicks(uint64_t windowMicros, int intervalMicros) {
-  return (windowMicros + intervalMicros - 1) / intervalMicros;
-}
-
-constexpr uint64_t BoundedSampleCount(uint64_t count, uint64_t maxCount) {
-  return count < maxCount ? count : maxCount;
-}
-
 struct Profiler {
   char name[64];
   int nameLength;
@@ -571,17 +563,10 @@ bool ReadOptions(const Nan::FunctionCallbackInfo<v8::Value> &info, Options *out)
   memcpy(out->name, *text, out->nameLength);
   out->name[out->nameLength] = '\0';
   const double millis = collectionInterval->IsNumber()
-      ? collectionInterval.As<v8::Number>()->Value() : 30000;
-  // Match the delay used by Node's setInterval, including fractional delays.
-  const uint64_t windowMillis =
-      millis >= 1 && millis <= INT32_MAX ? static_cast<uint64_t>(millis) : 1;
-  const uint64_t windowMicros = windowMillis * 1000;
-  // A collection timer can be delayed by synchronous application work.
-  constexpr uint64_t kMinSlackMicros = 250000;
-  const uint64_t quarterWindow = windowMicros / 4;
-  const uint64_t slack =
-      quarterWindow < kMinSlackMicros ? kMinSlackMicros : quarterWindow;
-  out->schedule = {static_cast<int>(micros), windowMicros + slack};
+      ? collectionInterval.As<v8::Number>()->Value()
+      : kDefaultCollectionIntervalMs;
+  out->schedule = {static_cast<int>(micros),
+                   BufferedCollectionWindowMicros(millis)};
   out->filtered = filtered->IsTrue();
   return true;
 }

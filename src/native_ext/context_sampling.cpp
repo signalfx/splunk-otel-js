@@ -51,6 +51,9 @@ struct Profiler {
   size_t nameLength;
   int64_t interval;
   int64_t activeInterval;
+  uint64_t bufferedWindowMicros;
+  size_t sampleLimit;
+  size_t byteLimit;
   int64_t nextSample;
   int64_t startTime;
   int64_t wallStartTime;
@@ -128,8 +131,6 @@ void SetIndex(v8::Local<v8::Array> array, uint32_t index,
 }
 
 #if NODE_MAJOR_VERSION >= 24
-constexpr size_t kMaxSamples = 10000;
-constexpr size_t kMaxSampleBytes = 16 * 1024 * 1024;
 constexpr size_t kMinSampleBytes = sizeof(Sample) + sizeof(Frame);
 constexpr int kMaxFrames = 128;
 constexpr size_t kMaxStringBytes = 1024;
@@ -269,8 +270,8 @@ void Capture(v8::Isolate *isolate) {
     if (!AcceptsSample(profiler, sample)) {
       continue;
     }
-    if (profiler->sampleCount >= kMaxSamples ||
-        kMaxSampleBytes - profiler->sampleBytes < kMinSampleBytes) {
+    if (profiler->sampleCount >= profiler->sampleLimit ||
+        profiler->byteLimit - profiler->sampleBytes < kMinSampleBytes) {
       profiler->droppedSamples++;
       continue;
     }
@@ -326,7 +327,7 @@ void Capture(v8::Isolate *isolate) {
   capture->byteSize = cursor;
   for (size_t i = 0; i < recipientCount; i++) {
     auto *profiler = recipients[i];
-    if (capture->byteSize > kMaxSampleBytes - profiler->sampleBytes) {
+    if (capture->byteSize > profiler->byteLimit - profiler->sampleBytes) {
       profiler->droppedSamples++;
       continue;
     }
@@ -460,6 +461,7 @@ struct Options {
   char name[64];
   size_t nameLength;
   int64_t interval;
+  uint64_t bufferedWindowMicros;
   bool filtered;
 };
 
@@ -470,10 +472,12 @@ bool ReadOptions(const Nan::FunctionCallbackInfo<v8::Value> &info,
     return false;
   }
   auto object = info[0].As<v8::Object>();
-  v8::Local<v8::Value> name, interval, filtered;
+  v8::Local<v8::Value> name, interval, collectionInterval, filtered;
   if (!Nan::Get(object, String("name")).ToLocal(&name) ||
       !Nan::Get(object, String("samplingIntervalMicroseconds"))
            .ToLocal(&interval) ||
+      !Nan::Get(object, String("collectionIntervalMs"))
+           .ToLocal(&collectionInterval) ||
       !Nan::Get(object, String("onlyFilteredStacktraces")).ToLocal(&filtered)) {
     return false;
   }
@@ -516,6 +520,10 @@ bool ReadOptions(const Nan::FunctionCallbackInfo<v8::Value> &info,
   memcpy(options->name, *utf8, options->nameLength);
   options->name[options->nameLength] = '\0';
   options->interval = static_cast<int64_t>(micros) * 1000;
+  const double millis = collectionInterval->IsNumber()
+      ? collectionInterval.As<v8::Number>()->Value()
+      : kDefaultCollectionIntervalMs;
+  options->bufferedWindowMicros = BufferedCollectionWindowMicros(millis);
   options->filtered = filtered->IsTrue();
   return true;
 }
@@ -561,14 +569,28 @@ int GetOrCreate(const Options &options, bool allowRunningUpdate) {
     Nan::ThrowError("Context sampler: profiler already running.");
     return -1;
   }
-  // The current recording keeps its interval until collection.
+  // The current window keeps its sampling interval and limits until collection.
   profiler.interval = options.interval;
+  profiler.bufferedWindowMicros = options.bufferedWindowMicros;
   profiler.filtered = options.filtered;
   return static_cast<int>(handle);
 }
 
 void ResetPeriod(Profiler *profiler) {
   ClearSamples(profiler);
+
+  constexpr size_t kMinSamples = 10000;
+  constexpr size_t kMinBytes = 16 * 1024 * 1024;
+  constexpr size_t kBytesPerTick = 2 * 1024;
+  constexpr size_t kMaxBytes = 128 * 1024 * 1024;
+  const uint64_t ticks = ExpectedTicks(profiler->bufferedWindowMicros,
+                                      profiler->interval / 1000);
+  const size_t budgetedTicks = static_cast<size_t>(
+      BoundedSampleCount(ticks, kMaxBytes / kBytesPerTick));
+  const size_t budgetedBytes = budgetedTicks * kBytesPerTick;
+  profiler->sampleLimit =
+      budgetedTicks < kMinSamples ? kMinSamples : budgetedTicks;
+  profiler->byteLimit = budgetedBytes < kMinBytes ? kMinBytes : budgetedBytes;
   profiler->droppedSamples = 0;
   profiler->startTime = HrTime();
   profiler->wallStartTime = MicroSecondsSinceEpoch() * 1000;

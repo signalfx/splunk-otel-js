@@ -42,8 +42,15 @@ interrupt check. A cheap function entered immediately afterward can appear hot.
 
 ## Capture limits
 
-Between collections, each profiler retains up to 10,000 stacks or 16 MiB of
-sample data, whichever comes first. A stack holds up to 128 frames, with up to
-1,024 UTF-8 bytes each for the function name and script name. The native
-profile’s `droppedSamples` counts stacks discarded at either buffer limit or
-because allocation failed. [Native sampler](../src/native_ext/context_sampling.cpp)
+Each profiler sizes its buffer limits from its collection interval and sampling
+rate. It allows an extra 25% of the window (at least 250 ms) for late collection.
+At 1 ms sampling and 30 s between collections, the limits are **37,500 stacks**
+and **about 73 MiB** of sample data. The sampler allocates memory as it captures
+stacks. Interval changes take effect after the current window is collected.
+
+The stack limit ranges from 10,000 to 65,536. The byte budget allows 2 KiB per
+expected tick, with a 16 MiB minimum and a 128 MiB maximum per profiler. Larger
+stacks can exhaust that budget first. Each stack holds up to 128 frames, with
+up to 1,024 UTF-8 bytes each for the function name and script name. The native
+profile’s `droppedSamples` counts stacks discarded at either limit or because
+allocation failed. [Native sampler](../src/native_ext/context_sampling.cpp)

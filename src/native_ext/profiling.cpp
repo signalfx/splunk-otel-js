@@ -7,7 +7,7 @@
 #include "util/hex.h"
 #include "util/modp_numtoa.h"
 #include "util/platform.h"
-#include <cstdint>
+#include <stdint.h>
 #include <inttypes.h>
 #include <nan.h>
 #include <stdio.h>

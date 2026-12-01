@@ -5,6 +5,23 @@ the active OpenTelemetry span. V8 can sample synchronous native work such as
 `crypto.pbkdf2Sync()` while it runs. The stack may show the native binding
 and its JavaScript callers.
 
+## Applications that use SIGPROF
+
+On Linux, the `SIGPROF` handler is shared by the entire process. If an
+application adds a listener with `process.on('SIGPROF', handler)` while the
+`signal` sampler is running, the listener can receive V8’s sampling ticks and
+the profiler can miss stacks. Removing the last listener can restore the
+default `SIGPROF` action. **V8’s next sampling tick can then terminate the
+Node.js process.** A `process.once('SIGPROF', handler)` listener removes itself
+when it fires, so this can happen before the first profile collection.
+
+If your application or a dependency handles `SIGPROF` in JavaScript or native
+code, set `SPLUNK_PROFILER_CONTEXT_SAMPLER=v8_interrupt` before starting
+Node.js 24 or later. Both continuous profiling and trace snapshots will use
+V8 interrupts. On earlier supported Node.js versions, the Linux `compatibility`
+sampler also uses `SIGPROF`. Keep CPU profiling and trace snapshots disabled
+on those versions if your application needs the signal. [Interrupt sampler](context-sampling.md)
+
 ## Enable profiling
 
 Enable continuous CPU profiling with the distro preload.
@@ -76,10 +93,6 @@ Two counters are available on the native `CpuProfile` before export.
   registrations rejected when all 65,536 token slots are in use. GC frees a
   slot once its token is unreachable from both the context cache and async
   frames. A matched record with no active span contributes zero.
-
-`SIGPROF` handlers are process-wide. Removing the application’s last JavaScript
-`SIGPROF` listener while a V8 CPU profiler is running can restore the default
-signal action and terminate the process on a later tick.
 
 ## Native allocation and binary compatibility
 
