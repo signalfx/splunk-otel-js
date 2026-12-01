@@ -500,6 +500,9 @@ describe(
       assert.ok(samplesIn(profile, name).length > 10_000);
       assertSamples(profile, 'lateWindowWork', firstSpan);
 
+      // Exclude samples from the previous window from the control count.
+      extension.collect(control);
+
       // The short window is now active. Deep stacks fill its 16 MiB budget
       // well before reaching its sample count limit.
       manager.with(firstContext, () =>
