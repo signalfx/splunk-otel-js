@@ -228,9 +228,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nodejs: &test_node_versions ['^22.15.0', '23', '24', '25', '26']
-        include:
-          - nodejs: '22.15.0' # Also test the exact minimum.
+        nodejs: &test_node_versions ['22.15.0', '23', '24', '25', '26']
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -282,21 +280,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ['ubuntu-24.04', 'macos-latest']
+        os: ['ubuntu-24.04', 'macos-latest', 'windows-2022']
         nodejs: *test_node_versions
         include:
           - os: 'macos-latest'
             python_version: '3.11'
-          - os: 'windows-2022'
-            nodejs: '22.15.0'
-          - os: 'windows-2022'
-            nodejs: '23.1.0'
-          - os: 'windows-2022'
-            nodejs: '24.0.0'
-          - os: 'windows-2022'
-            nodejs: '25.2.0'
-          - os: 'windows-2022'
-            nodejs: '26.0.0'
     services:
       neo4j:
         image: ${{ (matrix.os == 'ubuntu-24.04') && 'neo4j:4.4.42' || '' }}
@@ -322,7 +310,7 @@ jobs:
         env:
           NEO4J_TEST_WITH_LOCAL: ${{ (matrix.os == 'ubuntu-24.04') && 'true' || 'false' }}
       - name: Report Coverage
-        if: ${{ matrix.nodejs == '^22.15.0' && matrix.os == 'ubuntu-24.04' }}
+        if: ${{ matrix.nodejs == '22.15.0' && matrix.os == 'ubuntu-24.04' }}
         uses: codecov/codecov-action@3f20e214133d0983f9a10f3d63b0faf9241a3daa # v6.0.0
         with:
           verbose: true
@@ -395,21 +383,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ['ubuntu-24.04', 'macos-latest']
+        os: ['ubuntu-24.04', 'macos-latest', 'windows-2022']
         nodejs: *test_node_versions
         include:
           - os: 'macos-latest'
             python_version: '3.11'
-          - os: 'windows-2022'
-            nodejs: '22.15.0'
-          - os: 'windows-2022'
-            nodejs: '23.1.0'
-          - os: 'windows-2022'
-            nodejs: '24.0.0'
-          - os: 'windows-2022'
-            nodejs: '25.2.0'
-          - os: 'windows-2022'
-            nodejs: '26.0.0'
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # 6.0.2
@@ -424,7 +402,7 @@ jobs:
       - name: Test workspace packages
         run: npm run test:workspaces
       - name: Report Coverage
-        if: ${{ matrix.nodejs == '^22.15.0' && matrix.os == 'ubuntu-24.04' }}
+        if: ${{ matrix.nodejs == '22.15.0' && matrix.os == 'ubuntu-24.04' }}
         uses: codecov/codecov-action@3f20e214133d0983f9a10f3d63b0faf9241a3daa # v6.0.0
         with:
           verbose: true
