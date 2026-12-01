@@ -17,29 +17,31 @@ struct GCReads {
 void ReadDuringGC(v8::Isolate *isolate, v8::GCType, v8::GCCallbackFlags, void *data) {
   auto *reads = static_cast<GCReads *>(data);
   if (reads->beforeNestedGC != UINT32_MAX) return;
-  reads->beforeNestedGC = Reader::ReadSignalSafe();
-  reads->prologueToken = Reader::ReadAtGCStart();
+  reads->beforeNestedGC = Reader::ReadSignalSafe().index;
+  reads->prologueToken = Reader::ReadAtGCStart().index;
   isolate->LowMemoryNotification();
-  reads->afterNestedGC = Reader::ReadSignalSafe();
+  reads->afterNestedGC = Reader::ReadSignalSafe().index;
 }
 
-void CheckOwnership(const v8::FunctionCallbackInfo<v8::Value> &args) {
+void InitializeReader(const v8::FunctionCallbackInfo<v8::Value> &args) {
   auto *isolate = args.GetIsolate();
   const char *error = nullptr;
   if (!Reader::Initialize(isolate, args[0].As<v8::Object>(), &error)) {
     isolate->ThrowException(v8::Exception::Error(
         v8::String::NewFromUtf8(isolate, error).ToLocalChecked()));
-    return;
   }
+}
 
+void CheckOwnership(const v8::FunctionCallbackInfo<v8::Value> &args) {
+  auto *isolate = args.GetIsolate();
   isolate->Exit(); // Still locked by this thread.
-  const uint32_t afterExit = Reader::ReadSignalSafe();
+  const uint32_t afterExit = Reader::ReadSignalSafe().index;
   isolate->Enter();
 
   uint32_t whileUnlocked;
   {
     v8::Unlocker unlock(isolate); // Still current on this thread.
-    whileUnlocked = Reader::ReadSignalSafe();
+    whileUnlocked = Reader::ReadSignalSafe().index;
   }
 
   // This independent embedder callback runs without the sampler's GC cache.
@@ -47,7 +49,7 @@ void CheckOwnership(const v8::FunctionCallbackInfo<v8::Value> &args) {
   isolate->AddGCPrologueCallback(ReadDuringGC, &gc);
   isolate->LowMemoryNotification();
   isolate->RemoveGCPrologueCallback(ReadDuringGC, &gc);
-  const auto restoredToken = Reader::ReadSignalSafe();
+  const auto restoredToken = Reader::ReadSignalSafe().index;
   Reader::Reset();
 
   v8::Local<v8::Value> results[] = {
@@ -62,5 +64,6 @@ void CheckOwnership(const v8::FunctionCallbackInfo<v8::Value> &args) {
 } // namespace
 
 NODE_MODULE_INIT() {
+  NODE_SET_METHOD(exports, "initializeReader", InitializeReader);
   NODE_SET_METHOD(exports, "checkOwnership", CheckOwnership);
 }

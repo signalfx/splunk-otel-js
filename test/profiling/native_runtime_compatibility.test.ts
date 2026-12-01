@@ -55,7 +55,7 @@ function samplerHarness(t: TestContext) {
       isSupported: t.mock.fn(() => nativeSignalSupported),
       setContextStorage: t.mock.fn(),
       clearContextStorage: t.mock.fn(),
-      registerContext: t.mock.fn(() => 1),
+      registerContext: t.mock.fn(() => ({})),
     },
   };
   const info = t.mock.method(diag, 'info', () => {});

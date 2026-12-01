@@ -19,13 +19,20 @@ bool Initialize(v8::Isolate *isolate, v8::Local<v8::Object> storage,
                 const char **error);
 bool IsInitialized() noexcept;
 
+// The tagged object address is valid only for the current lookup on the
+// isolate thread. The registry checks it against its GC-updated weak handle.
+struct Token {
+  uintptr_t address;
+  uint32_t index;
+};
+
 bool OwnsRegisteredIsolate() noexcept;
 // The GC prologue runs before V8 starts moving objects.
-uint32_t ReadAtGCStart() noexcept;
+Token ReadAtGCStart() noexcept;
 
 // Read the active ALS token on the interrupted isolate thread.
-// Zero means there is no token or the reader could not safely look it up.
-uint32_t ReadSignalSafe() noexcept;
+// An empty result has a zero address.
+Token ReadSignalSafe() noexcept;
 
 // Call on the isolate thread with sampling stopped or SIGPROF blocked.
 void Reset();

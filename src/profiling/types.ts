@@ -128,11 +128,11 @@ export interface SignalSamplingExtension extends ProfilingExtension {
   /** Clears registration only if this storage is still the registered instance. */
   clearContextStorage(storage: object): void;
   /**
-   * Returns an opaque positive integer token for SIGPROF lookup while `owner` is live,
+   * Returns an opaque object that owns its SIGPROF slot for as long as it is reachable,
    * or `0` on a type/length mismatch or full registry.
    * Callers must validate IDs with `isSpanContextValid`.
    */
-  registerContext(owner: object, traceId: string, spanId: string): number;
+  registerContext(context: object, traceId: string, spanId: string): object | 0;
 }
 
 export type ProfilingExporterFactory = (

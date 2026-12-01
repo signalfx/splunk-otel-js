@@ -38,7 +38,6 @@ void Set(v8::Local<v8::Object> object, const char *key,
 }
 #if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
 constexpr size_t kMaxTokens = 65536;
-constexpr uint32_t kMaxGeneration = 32767;
 constexpr int kMaxStackFrames = 128;
 constexpr int kMaxStringBytes = 1024;
 
@@ -71,9 +70,7 @@ struct TraceContext {
 
 struct TokenSlot {
   TraceContext traceContext{};
-  v8::Global<v8::Object> weakContext;
-  uint32_t generation = 1;
-  bool live = false;
+  v8::Global<v8::Object> weakToken;
 };
 
 struct SignalSample {
@@ -168,11 +165,16 @@ __attribute__((tls_model("initial-exec")))
 #endif
 thread_local State *sampledState = nullptr;
 
-const TraceContext *ResolveToken(const State &current, uint32_t token) noexcept {
-  if (token <= 1) return nullptr;
-  const auto &slot = current.tokens[token & 0xffff];
-  if (!slot.live || slot.generation != (token >> 16)) return nullptr;
-  return &slot.traceContext;
+const TraceContext *ResolveToken(const State &current,
+                                 SignalContextReader::Token token) noexcept {
+  if (!token.address || token.index >= kMaxTokens) return nullptr;
+  const auto &slot = current.tokens[token.index];
+  if (slot.weakToken.IsEmpty()) return nullptr;
+  // A separately boxed copy of this index must not inherit the slot's IDs.
+  using v8::internal::ValueHelper;
+  const auto *owner = ValueHelper::HandleAsValue(slot.weakToken);
+  return ValueHelper::ValueAsAddress(owner) == token.address ? &slot.traceContext
+                                                             : nullptr;
 }
 
 void SetGcPhase(State &current, GcPhase phase) noexcept {
@@ -421,15 +423,9 @@ void RemoveActive(Profiler *profiler) {
 void ReleaseToken(const v8::WeakCallbackInfo<TokenSlot> &info) {
   BlockSignal blocked;
   auto *slot = info.GetParameter();
-  slot->weakContext.Reset();
-  slot->live = false;
-  // A generation prevents an old ALS token ever naming a recycled context.
-  // Retire a slot permanently rather than wrapping its generation.
-  if (slot->generation < kMaxGeneration) {
-    ++slot->generation;
-    state.freeTokens[state.freeTokenCount++] =
-        static_cast<uint32_t>(slot - state.tokens);
-  }
+  slot->weakToken.Reset();
+  // Every ALS frame that can use this slot keeps the token object alive.
+  state.freeTokens[state.freeTokenCount++] = static_cast<uint32_t>(slot - state.tokens);
 }
 
 template <size_t size>
@@ -472,18 +468,18 @@ NAN_METHOD(RegisterContext) {
     return;
   }
 
+  const uint32_t index = state.freeTokens[--state.freeTokenCount];
   TraceContext traceContext;
   CopyContextId<16>(info.GetIsolate(), traceId, traceContext.traceId);
   CopyContextId<8>(info.GetIsolate(), spanId, traceContext.spanId);
 
+  auto token = v8::NumberObject::New(info.GetIsolate(), index).As<v8::Object>();
   BlockSignal blocked;
-  const uint32_t index = state.freeTokens[--state.freeTokenCount];
   auto &slot = state.tokens[index];
   slot.traceContext = traceContext;
-  slot.weakContext.Reset(info.GetIsolate(), info[0].As<v8::Object>());
-  slot.weakContext.SetWeak(&slot, ReleaseToken, v8::WeakCallbackType::kParameter);
-  slot.live = true;
-  info.GetReturnValue().Set(static_cast<int32_t>((slot.generation << 16) | index));
+  slot.weakToken.Reset(info.GetIsolate(), token);
+  slot.weakToken.SetWeak(&slot, ReleaseToken, v8::WeakCallbackType::kParameter);
+  info.GetReturnValue().Set(token);
 }
 
 NAN_METHOD(SetContextStorage) {

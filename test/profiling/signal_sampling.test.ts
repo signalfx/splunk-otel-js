@@ -146,8 +146,9 @@ it(
     assert.ifError(build.error);
     assert.equal(build.status, 0, build.stderr);
 
-    const { checkOwnership } = require(addon);
-    const storage = new AsyncLocalStorage<number>();
+    const { initializeReader, checkOwnership } = require(addon);
+    const storage = new AsyncLocalStorage();
+    storage.run(1, () => initializeReader(storage));
     const token = 17;
     const [
       afterExit,
@@ -156,7 +157,7 @@ it(
       afterNested,
       atGCStart,
       restoredToken,
-    ] = storage.run(token, () => checkOwnership(storage));
+    ] = storage.run(Object(token), () => checkOwnership());
     assert.equal(afterExit, 0, 'Token after exiting the isolate');
     assert.equal(whileUnlocked, 0, 'Token while the isolate is unlocked');
     assert.equal(beforeNested, 0, 'Live signal lookup in a GC prologue');
@@ -317,8 +318,9 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
       assert.equal(registerContext(...args), 0);
     }
     // Rejections must not leave an exception pending or damage registration.
-    assert.ok(
-      registerContext(firstContext, firstSpan.traceId, firstSpan.spanId) > 1
+    assert.equal(
+      typeof registerContext(firstContext, firstSpan.traceId, firstSpan.spanId),
+      'object'
     );
   });
 
@@ -856,6 +858,10 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
   it('retains captured labels after the owning context is garbage collected', () => {
     const output = runFixture('signal_sampling_weak_owner.ts', ['--expose-gc']);
     assert.match(output, /captured labels survived context collection/);
+  });
+
+  it('reuses a slot past 32,767 registrations while a saved frame keeps its own slot', () => {
+    runFixture('signal_token_lifetime.ts', ['--expose-gc']);
   });
 
   it(

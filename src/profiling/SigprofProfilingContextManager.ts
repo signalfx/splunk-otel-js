@@ -23,10 +23,10 @@ import type { SignalSamplingExtension } from './types';
 
 export class SigprofProfilingContextManager extends AsyncLocalStorageContextManager {
   private readonly _contextStorage = new AsyncLocalStorage<
-    number | undefined
+    object | 1 | undefined
   >();
   // Zero caches a context without valid span IDs; undefined means a cache miss.
-  private readonly _tokens = new WeakMap<Context, number>();
+  private readonly _tokens = new WeakMap<Context, object | 0>();
   private readonly _extension: SignalSamplingExtension;
   private _storageRegistered = false;
   private _registrationErrorLogged = false;
@@ -80,16 +80,15 @@ export class SigprofProfilingContextManager extends AsyncLocalStorageContextMana
       return;
     }
 
-    // A positive Smi sentinel lets the native reader validate Node's current
-    // AsyncContextFrame and this storage key. The native registry reserves 1;
-    // it cannot identify a real context, including during re-registration.
+    // The primitive sentinel lets the reader validate this ALS key at startup.
+    // Registered tokens are objects, so the sentinel cannot label a sample.
     this._contextStorage.run(1, () => {
       this._extension.setContextStorage(this._contextStorage);
     });
     this._storageRegistered = true;
   }
 
-  private _registerToken(context: Context): number {
+  private _registerToken(context: Context): object | 0 {
     // Cached activations skip this path. Keep a boundary for custom Context or
     // Span implementations that throw while extracting or validating span IDs.
     try {
@@ -104,7 +103,7 @@ export class SigprofProfilingContextManager extends AsyncLocalStorageContextMana
         spanContext.traceId,
         spanContext.spanId
       );
-      // Capacity can become available after propagated Contexts are collected.
+      // Capacity becomes available when propagated tokens are collected.
       // Cache successes only so a later activation can retry registration.
       if (token !== 0) this._tokens.set(context, token);
       return token;

@@ -29,8 +29,8 @@ registration error and skips profiling.
 | `v8_interrupt` | Other Node.js 24+ runtimes, including macOS and Windows. Captures JavaScript stacks when V8 services an interrupt. |
 | `compatibility` | Supported Node.js versions below 24, even with experimental async context frames enabled. Matches V8 stacks to span activations recorded through `async_hooks`. |
 
-SIGPROF reads V8’s private map layout and requires pointer compression, V8
-sandboxing, and map packing to be disabled. Set `SPLUNK_PROFILER_CONTEXT_SAMPLER`
+SIGPROF reads V8’s private map and boxed-number layouts and requires pointer
+compression, V8 sandboxing, and map packing to be disabled. Set `SPLUNK_PROFILER_CONTEXT_SAMPLER`
 at startup to override the default (values are case-insensitive). If the
 platform or V8 build flags rule out `signal`, the SDK logs the reason and uses
 the runtime’s fallback even for an explicit `signal` override.
@@ -73,8 +73,9 @@ Two counters are available on the native `CpuProfile` before export.
 
 - `droppedSamples` counts signal context records discarded when the buffer was full.
 - `contextMisses` counts V8 stacks without a unique signal match plus context
-  registrations rejected when the 65,536 token slots were exhausted. A matched
-  record with no active span contributes zero.
+  registrations rejected when all 65,536 token slots are in use. GC frees a
+  slot once its token is unreachable from both the context cache and async
+  frames. A matched record with no active span contributes zero.
 
 `SIGPROF` handlers are process-wide. Removing the application’s last JavaScript
 `SIGPROF` listener while a V8 CPU profiler is running can restore the default

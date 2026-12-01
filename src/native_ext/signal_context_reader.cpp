@@ -47,6 +47,7 @@ v8::Isolate *registeredIsolate = nullptr;
 v8::Global<v8::Object> registeredStorage;
 int storageHash = 0;
 int mapInstanceType = -1;
+int wrapperInstanceType = -1;
 uint32_t initialized = 0;
 
 Address Slot(Address object, size_t slot) noexcept {
@@ -113,7 +114,7 @@ v8::Local<v8::Value> CurrentAsyncContextFrameHandle(v8::Isolate *isolate) {
 //   storageHash & (B - 1) --> bucket head --> entry --> next entry --> -1
 //
 // Capacity is 2*B entries. Bucket heads and links are Smi entry indices.
-uint32_t Lookup(Address frame, Address storage) noexcept {
+Address Lookup(Address frame, Address storage) noexcept {
   if (!IsHeapPointer(frame) ||
       Internals::GetInstanceType(frame) != mapInstanceType) {
     return 0;
@@ -184,14 +185,7 @@ uint32_t Lookup(Address frame, Address storage) noexcept {
         kBucketTableSlot + buckets + static_cast<size_t>(entry) * kEntrySlots;
 
     if (Slot(table, offset) == storage) {
-      const Address value = Slot(table, offset + 1);
-
-      if (!IsSmi(value)) {
-        return 0;
-      }
-
-      const int token = Internals::SmiValue(value);
-      return token > 0 ? static_cast<uint32_t>(token) : 0;
+      return Slot(table, offset + 1);
     }
 
     entrySlot = Slot(table, offset + 2);
@@ -200,8 +194,19 @@ uint32_t Lookup(Address frame, Address storage) noexcept {
   return 0;
 }
 
-uint32_t CurrentToken() noexcept {
-  return Lookup(CurrentAsyncContextFrameAddress(), StorageAddress());
+Token DecodeToken(Address value) noexcept {
+  if (!IsHeapPointer(value) ||
+      Internals::GetInstanceType(value) != wrapperInstanceType) return {};
+  // JSPrimitiveWrapper::value follows the JSObject header. Number tokens
+  // store their immutable slot index here as a Smi.
+  const Address index =
+      Slot(value, Internals::kJSObjectHeaderSize / sizeof(Address));
+  if (!IsSmi(index)) return {};
+  return {value, static_cast<uint32_t>(Internals::SmiValue(index))};
+}
+
+Token CurrentToken() noexcept {
+  return DecodeToken(Lookup(CurrentAsyncContextFrameAddress(), StorageAddress()));
 }
 
 // Heap::CollectGarbage holds DisallowJavascriptExecution across the entire
@@ -274,15 +279,19 @@ bool Initialize(v8::Isolate *isolate, v8::Local<v8::Object> storage,
   }
 
   const uint32_t expectedToken = token.As<v8::Int32>()->Value();
+  auto probe = v8::NumberObject::New(isolate, expectedToken);
 
   storageHash = storage->GetIdentityHash();
   registeredStorage.Reset(isolate, storage);
   registeredIsolate = isolate;
 
   const Address frameAddress = ValueHelper::ValueAsAddress(*frame);
+  const Address probeAddress = ValueHelper::ValueAsAddress(*probe);
   mapInstanceType = Internals::GetInstanceType(frameAddress);
+  wrapperInstanceType = Internals::GetInstanceType(probeAddress);
   if (CurrentAsyncContextFrameAddress() != frameAddress ||
-      Lookup(frameAddress, StorageAddress()) != expectedToken) {
+      Lookup(frameAddress, StorageAddress()) != ValueHelper::ValueAsAddress(*token) ||
+      DecodeToken(probeAddress).index != expectedToken) {
     Reset();
     return Fail(error, "V8 ALS layout validation failed for signal sampling");
   }
@@ -303,23 +312,22 @@ bool OwnsRegisteredIsolate() noexcept {
 #endif
 }
 
-uint32_t ReadAtGCStart() noexcept {
+Token ReadAtGCStart() noexcept {
 #if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
-  return OwnsRegisteredIsolate() ? CurrentToken() : 0;
-#else
-  return 0;
+  if (OwnsRegisteredIsolate()) return CurrentToken();
 #endif
+  return {};
 }
 
-uint32_t ReadSignalSafe() noexcept {
+Token ReadSignalSafe() noexcept {
 #if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
   if (!OwnsRegisteredIsolate() || !JavascriptExecutionAllowed(registeredIsolate)) {
-    return 0;
+    return {};
   }
   __atomic_signal_fence(__ATOMIC_ACQUIRE);
   return CurrentToken();
 #else
-  return 0;
+  return {};
 #endif
 }
 

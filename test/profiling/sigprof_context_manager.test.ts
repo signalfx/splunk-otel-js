@@ -36,13 +36,15 @@ const childSpan: SpanContext = {
 };
 const parentContext = trace.setSpanContext(ROOT_CONTEXT, parentSpan);
 const childContext = trace.setSpanContext(parentContext, childSpan);
+const parentToken = {};
+const childToken = {};
 
 function managerHarness(
   t: TestContext,
   register: SignalSamplingExtension['registerContext'],
   logger: typeof diag.warn = () => {}
 ) {
-  let storage: AsyncLocalStorage<number | undefined>;
+  let storage: AsyncLocalStorage<object | 1 | undefined>;
   const registration = t.mock.fn(register);
   const warning = t.mock.method(diag, 'warn', logger);
   const extension: SignalSamplingExtension = {
@@ -51,7 +53,7 @@ function managerHarness(
     setContextStorage(value) {
       // Observe the ALS instance through the native extension's public
       // registration contract, without accessing manager internals.
-      storage = value as AsyncLocalStorage<number | undefined>;
+      storage = value as AsyncLocalStorage<object | 1 | undefined>;
     },
     clearContextStorage() {},
     registerContext: registration,
@@ -98,12 +100,12 @@ for (const failure of ['throws', 'returns zero'] as const) {
         if (failure === 'throws') throw new Error('child registration failed');
         return 0;
       }
-      return 17;
+      return parentToken;
     });
     let childCalls = 0;
     await harness.manager.with(parentContext, async () => {
       for (let activation = 0; activation < 2; activation++) {
-        assert.equal(harness.token(), 17);
+        assert.strictEqual(harness.token(), parentToken);
         const child = harness.manager.with(childContext, async () => {
           childCalls++;
           assert.strictEqual(harness.manager.active(), childContext);
@@ -116,10 +118,10 @@ for (const failure of ['throws', 'returns zero'] as const) {
           assert.strictEqual(harness.token(), undefined);
         });
         assert.strictEqual(harness.manager.active(), parentContext);
-        assert.equal(harness.token(), 17);
+        assert.strictEqual(harness.token(), parentToken);
         await child;
         assert.strictEqual(harness.manager.active(), parentContext);
-        assert.equal(harness.token(), 17);
+        assert.strictEqual(harness.token(), parentToken);
       }
     });
     assert.equal(childCalls, 2);
@@ -136,7 +138,7 @@ for (const failure of ['throws', 'returns zero'] as const) {
 it('preserves application exceptions and rejected promises without retrying callbacks', async (t) => {
   const harness = managerHarness(t, (owner) => {
     if (owner === childContext) throw new Error('registration failed');
-    return 17;
+    return parentToken;
   });
   const syncError = new Error('application sync failure');
   let syncCalls = 0;
@@ -177,7 +179,7 @@ it('preserves application exceptions and rejected promises without retrying call
 });
 
 it('reuses contexts without valid spans without repeated extraction or native registration', (t) => {
-  const harness = managerHarness(t, () => 17);
+  const harness = managerHarness(t, () => parentToken);
   const absentContext = ROOT_CONTEXT.setValue(Symbol('untraced-context'), true);
   const absentLookup = t.mock.method(absentContext, 'getValue');
   const invalidSpan = trace.wrapSpanContext({
@@ -203,9 +205,9 @@ it('reuses contexts without valid spans without repeated extraction or native re
   // Reusing an untraced context must still clear a successfully registered
   // parent's profiling token and restore it after the child scope completes.
   harness.manager.with(parentContext, () => {
-    assert.equal(harness.token(), 17);
+    assert.strictEqual(harness.token(), parentToken);
     activateUntracedContexts();
-    assert.equal(harness.token(), 17);
+    assert.strictEqual(harness.token(), parentToken);
     assert.strictEqual(harness.manager.active(), parentContext);
   });
   assert.equal(absentLookup.mock.callCount(), 1);
@@ -223,15 +225,15 @@ it('retries registration failures and capacity exhaustion, then caches successfu
     if (context === childContext && attempt === 1)
       throw new Error('temporary failure');
     if (context === parentContext && attempt === 1) return 0;
-    return context === childContext ? 41 : 42;
+    return context === childContext ? childToken : parentToken;
   });
   for (const [context, token] of [
-    [childContext, 41],
-    [parentContext, 42],
+    [childContext, childToken],
+    [parentContext, parentToken],
   ] as const) {
     assert.strictEqual(harness.manager.with(context, harness.token), undefined);
-    assert.equal(harness.manager.with(context, harness.token), token);
-    assert.equal(harness.manager.with(context, harness.token), token);
+    assert.strictEqual(harness.manager.with(context, harness.token), token);
+    assert.strictEqual(harness.manager.with(context, harness.token), token);
     assert.equal(attempts.get(context), 2);
   }
   assert.equal(harness.registration.mock.callCount(), 4);
@@ -262,7 +264,7 @@ it('warns once per manager without letting a throwing diagnostic logger break re
 });
 
 it('contains span-context extraction errors and retries them before caching a valid token', (t) => {
-  const harness = managerHarness(t, () => 31);
+  const harness = managerHarness(t, () => childToken);
   const span = trace.wrapSpanContext(childSpan);
   let extractions = 0;
   t.mock.method(span, 'spanContext', () => {
@@ -280,8 +282,8 @@ it('contains span-context extraction errors and retries them before caching a va
   assert.equal(actual, 'callback result');
   assert.equal(calls, 1);
   assert.equal(harness.registration.mock.callCount(), 0);
-  assert.equal(harness.manager.with(context, harness.token), 31);
-  assert.equal(harness.manager.with(context, harness.token), 31);
+  assert.strictEqual(harness.manager.with(context, harness.token), childToken);
+  assert.strictEqual(harness.manager.with(context, harness.token), childToken);
   assert.equal(extractions, 2);
   assert.equal(harness.registration.mock.callCount(), 1);
   assert.equal(harness.warning.mock.callCount(), 1);
