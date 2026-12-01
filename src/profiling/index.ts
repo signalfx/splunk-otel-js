@@ -57,6 +57,38 @@ import { isTracingContextManagerEnabled } from '../tracing';
 
 export type { StartProfilingOptions, ProfilingOptions };
 
+const DEFAULT_CALLSTACK_INTERVAL_MS = 1_000;
+const MAX_SAMPLING_INTERVAL_MICROSECONDS = 0x7fff_ffff; // V8 takes a signed int32.
+export const DEFAULT_COLLECTION_INTERVAL_MS = 30_000;
+const MAX_COLLECTION_INTERVAL_MS = 10 * 60_000;
+
+export function capCollectionIntervalMs(intervalMs: number): number {
+  return typeof intervalMs === 'number'
+    ? Math.min(intervalMs, MAX_COLLECTION_INTERVAL_MS)
+    : DEFAULT_COLLECTION_INTERVAL_MS;
+}
+
+export function toSamplingIntervalMicroseconds(
+  intervalMs: number | undefined,
+  fallbackMs = DEFAULT_CALLSTACK_INTERVAL_MS
+): number {
+  // An invalid setting should not select the fastest sampling rate.
+  const ms =
+    typeof intervalMs === 'number' && intervalMs > 0 ? intervalMs : fallbackMs;
+  return Math.min(
+    MAX_SAMPLING_INTERVAL_MICROSECONDS,
+    Math.max(1, Math.round(ms * 1_000))
+  );
+}
+
+export function getEffectiveSamplingIntervalMs(
+  extension: ProfilingExtension,
+  handle: number
+): number | undefined {
+  const micros = extension.getSamplingIntervalMicroseconds(handle);
+  return micros === undefined ? undefined : micros / 1_000;
+}
+
 /* The following are wrappers around native functions to give more context to profiling samples. */
 function extStopProfiling(handle: number, extension: ProfilingExtension) {
   diag.debug('profiling: Stopping');
@@ -191,18 +223,23 @@ export function startProfiling(options: ProfilingOptions) {
     return profilingUnavailable();
   }
 
-  const samplingIntervalMicroseconds = options.callstackInterval * 1_000;
-  const startOptions = {
-    name: 'splunk-otel-js-profiler',
-    samplingIntervalMicroseconds,
-    collectionIntervalMs: options.collectionDuration,
-    maxSampleCutoffDelayMicroseconds: samplingIntervalMicroseconds / 2,
-    recordDebugInfo: false,
-  };
-
+  const samplingIntervalMicroseconds = toSamplingIntervalMicroseconds(
+    options.callstackInterval
+  );
+  const collectionIntervalMs = capCollectionIntervalMs(
+    options.collectionDuration
+  );
   let handle: number;
   try {
-    handle = extStartProfiling(extension, startOptions);
+    handle = extStartProfiling(extension, {
+      name: 'splunk-otel-js-profiler',
+      samplingIntervalMicroseconds,
+      collectionIntervalMs,
+      maxSampleCutoffDelayMicroseconds: Math.floor(
+        samplingIntervalMicroseconds / 2
+      ),
+      recordDebugInfo: false,
+    });
   } catch (error) {
     logProfilingError(`Unable to start the ${mode} CPU profiler.`, error);
     return profilingUnavailable();
@@ -223,7 +260,7 @@ export function startProfiling(options: ProfilingOptions) {
   }
   recordEffectiveState({
     profilerEnabled: true,
-    callStackInterval: options.callstackInterval,
+    callStackInterval: getEffectiveSamplingIntervalMs(extension, handle),
     memoryProfilerEnabled: memoryStarted,
   });
 
@@ -280,7 +317,7 @@ export function startProfiling(options: ProfilingOptions) {
         // Native collection can fail while restarting the next sampling window.
         await stop();
       }
-    }, options.collectionDuration);
+    }, collectionIntervalMs);
 
     cpuSamplesCollectInterval.unref();
 
@@ -295,7 +332,7 @@ export function startProfiling(options: ProfilingOptions) {
         } catch (error) {
           logProfilingError('Unable to collect the heap profile.', error);
         }
-      }, options.collectionDuration);
+      }, collectionIntervalMs);
 
       memSamplesCollectInterval.unref();
     }
@@ -446,6 +483,7 @@ export function loadExtension(): ProfilingExtension | undefined {
 export function noopExtension(): ProfilingExtension {
   return {
     getOrCreateCpuProfiler: (_options: NativeProfilingOptions) => -1,
+    getSamplingIntervalMicroseconds: (_handle: number) => undefined,
     startCpuProfiler: (_handle: number) => false,
     addTraceIdFilter: (_handle: number, _traceId: string) => false,
     removeTraceIdFilter: (_handle: number, _traceId: string) => {},
@@ -496,9 +534,14 @@ export function _setDefaultOptions(
     serviceName,
     endpoint,
     callstackInterval:
-      options.callstackInterval ||
-      getConfigNumber('SPLUNK_PROFILER_CALL_STACK_INTERVAL', 1000),
-    collectionDuration: options.collectionDuration || 30_000,
+      options.callstackInterval ??
+      getConfigNumber(
+        'SPLUNK_PROFILER_CALL_STACK_INTERVAL',
+        DEFAULT_CALLSTACK_INTERVAL_MS
+      ),
+    collectionDuration: capCollectionIntervalMs(
+      options.collectionDuration || DEFAULT_COLLECTION_INTERVAL_MS
+    ),
     resource,
     exporterFactory: options.exporterFactory ?? defaultExporterFactory,
     memoryProfilingEnabled,

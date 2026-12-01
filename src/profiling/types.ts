@@ -95,8 +95,9 @@ export interface ProfilingExtension {
   // Creates or reconfigures the named profiler without starting it. A running
   // profiler applies interval changes at the next collection boundary.
   getOrCreateCpuProfiler(options: NativeProfilingOptions): number;
-  // Active interval while recording, or the configured interval when stopped.
-  getSamplingIntervalMicroseconds?(handle: number): number | undefined;
+  // Active interval while recording, configured interval when stopped.
+  // An unknown handle returns undefined.
+  getSamplingIntervalMicroseconds(handle: number): number | undefined;
   // Start the profiler, no-op if it is already running.
   startCpuProfiler(handle: number): boolean;
   /** Returns true if the filter was added or was already present on this handle. */

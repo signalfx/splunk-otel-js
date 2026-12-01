@@ -256,3 +256,100 @@ it('preserves application callback errors when span ID extraction or diagnostic 
     manager.disable();
   }
 });
+
+it('rounds and clamps continuous sampling intervals before native startup', async (t) => {
+  const nativeStart = t.mock.method(loadExtension()!, 'start');
+  for (const [ms, micros] of [
+    [1.001, 1_001],
+    [0.5006, 501],
+    [0.0001, 1],
+    [2_147_483.648, 0x7fff_ffff],
+    [Number.MAX_VALUE, 0x7fff_ffff],
+    [Infinity, 0x7fff_ffff],
+    [0, 1_000_000],
+    [-1, 1_000_000],
+    [-Infinity, 1_000_000],
+    [NaN, 1_000_000],
+  ]) {
+    const profiler = startProfiling(
+      _setDefaultOptions({
+        callstackInterval: ms,
+        collectionDuration: 100,
+        exporterFactory: () => [],
+      })
+    );
+    try {
+      assert.equal(profiler.started, true);
+      const { samplingIntervalMicroseconds, maxSampleCutoffDelayMicroseconds } =
+        nativeStart.mock.calls.at(-1)!.arguments[0];
+      assert.equal(samplingIntervalMicroseconds, micros);
+      assert.equal(maxSampleCutoffDelayMicroseconds, Math.floor(micros / 2));
+      const effective =
+        process.platform === 'win32' && hasInterruptSampler
+          ? Math.max(1_000, micros)
+          : micros;
+      assert.equal(getEffectiveState().callStackInterval, effective / 1_000);
+    } finally {
+      await profiler.stop();
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
+it('starts both profilers with out-of-range sampling intervals from the environment', () => {
+  process.env.SPLUNK_PROFILER_CALL_STACK_INTERVAL = '3000000';
+  process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '-1';
+  startProfilers({ exporterFactory: () => [] });
+
+  const state = getEffectiveState();
+  assert.equal(state.profilerEnabled, true);
+  assert.equal(state.callStackInterval, 2_147_483.647);
+  assert.equal(state.snapshotProfilerEnabled, true);
+  assert.equal(state.snapshotSamplingInterval, 1);
+  assert.deepEqual(errors, []);
+});
+
+it('caps continuous, heap, and snapshot collection at ten minutes', async (t) => {
+  const maxMs = 600_000;
+  process.env.SPLUNK_CPU_PROFILER_COLLECTION_INTERVAL = String(
+    Number.MAX_SAFE_INTEGER
+  );
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const extension = loadExtension()!;
+  const continuousStart = t.mock.method(extension, 'start');
+  const configureSnapshot = t.mock.method(extension, 'getOrCreateCpuProfiler');
+  const collect = t.mock.method(extension, 'collect', () => null);
+  const collectHeap = t.mock.method(
+    extension,
+    'collectHeapProfile',
+    () => null
+  );
+
+  startProfilers({
+    collectionDuration: maxMs + 1,
+    memoryProfilingEnabled: true,
+    exporterFactory: () => [],
+  });
+  await nextTurn();
+
+  const continuous = continuousStart.mock.calls[0];
+  assert.equal(continuous.arguments[0].collectionIntervalMs, maxMs);
+  const snapshots = snapshotProfiler()!;
+  snapshots.setSamplingInterval(2);
+  assert.deepEqual(
+    configureSnapshot.mock.calls.map(
+      (call) => call.arguments[0].collectionIntervalMs
+    ),
+    [maxMs, maxMs]
+  );
+
+  t.mock.timers.tick(maxMs - 1);
+  assert.equal(collect.mock.callCount(), 0);
+  assert.equal(collectHeap.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(
+    collect.mock.calls.map((call) => call.arguments[0]).sort(),
+    [continuous.result, snapshots.profilerHandle].sort()
+  );
+  assert.equal(collectHeap.mock.callCount(), 1);
+});

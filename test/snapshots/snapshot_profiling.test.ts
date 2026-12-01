@@ -192,6 +192,16 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
     mock.timers.tick(30_000);
     assert.equal(send.mock.callCount(), exportCount);
     assert.equal(getEffectiveState().snapshotSamplingInterval, 20);
+
+    // A stopped handle reports its configured interval even without an export.
+    const nativeStop = profiler.extension.stop.bind(profiler.extension);
+    t.mock.method(profiler.extension, 'stop', (handle: number) => {
+      nativeStop(handle);
+      return null;
+    });
+    setSnapshotProfilingActive(false, 30);
+    assert.equal(getEffectiveState().snapshotSamplingInterval, 30);
+    assert.equal(send.mock.callCount(), exportCount);
   });
 });
 
@@ -352,35 +362,50 @@ describe('snapshot profiler setActive', () => {
     assert.deepStrictEqual(removed.sort(), [traceB, traceA].sort());
   });
 
-  it('reconfigures the native profiler only when the sampling interval changes', async () => {
+  it('defaults the initial snapshot interval and applies a changed interval within native bounds', (t) => {
     const configured: number[] = [];
     const collectionIntervalMs = 4_500;
     const extension: ProfilingExtension = {
       ...noopExtension(),
       getOrCreateCpuProfiler: (options) => {
         assert.equal(options.collectionIntervalMs, collectionIntervalMs);
+        assert.equal(
+          options.maxSampleCutoffDelayMicroseconds,
+          Math.floor(options.samplingIntervalMicroseconds / 2)
+        );
         configured.push(options.samplingIntervalMicroseconds);
         return 1;
       },
+      // Model the Windows interrupt sampler's 1 ms minimum.
+      getSamplingIntervalMicroseconds: () =>
+        Math.max(1_000, configured.at(-1)!),
     };
     const profiler = new SnapshotProfiler(
       {
         serviceName: 'test',
         endpoint: 'http://localhost:4318',
         resource: emptyResource(),
-        samplingIntervalMs: 1,
+        samplingIntervalMs: NaN,
         collectionIntervalMs,
         active: true,
       },
       extension
     );
 
+    t.after(() => profiler.stop());
     assert.deepStrictEqual(configured, [1_000]);
-    profiler.setSamplingInterval(5);
-    assert.deepStrictEqual(configured, [1_000, 5_000]);
-    profiler.setSamplingInterval(5);
-    assert.deepStrictEqual(configured, [1_000, 5_000]);
-
-    await profiler.stop();
+    profiler.setSamplingInterval(1.001);
+    profiler.setSamplingInterval(0.5006);
+    profiler.setSamplingInterval(0.501);
+    profiler.setSamplingInterval(0);
+    profiler.setSamplingInterval(-1);
+    profiler.setSamplingInterval(NaN);
+    assert.equal(profiler.effectiveSamplingIntervalMs, 1);
+    profiler.setSamplingInterval(0.0001);
+    profiler.setSamplingInterval(0.001);
+    profiler.setSamplingInterval(Number.MAX_VALUE);
+    profiler.setSamplingInterval(Infinity);
+    profiler.setSamplingInterval(2_147_483.647);
+    assert.deepStrictEqual(configured, [1_000, 1_001, 501, 1, 0x7fff_ffff]);
   });
 });

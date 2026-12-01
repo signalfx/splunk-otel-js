@@ -15,7 +15,7 @@
  */
 
 import { diag } from '@opentelemetry/api';
-import { startProfiling } from './index';
+import { startProfiling, toSamplingIntervalMicroseconds } from './index';
 import type { ProfilingOptions } from './types';
 import { recordEffectiveState } from '../opamp/effective-state';
 import {
@@ -57,7 +57,11 @@ export class ProfilingController {
   private _callgraphsSelectionProbability: number | undefined;
 
   constructor(baseOptions: ProfilingOptions) {
-    this._baseOptions = baseOptions;
+    this._baseOptions = {
+      ...baseOptions,
+      callstackInterval:
+        toSamplingIntervalMicroseconds(baseOptions.callstackInterval) / 1_000,
+    };
   }
 
   // Starts the always-on profiler per the local/default configuration, before
@@ -148,13 +152,11 @@ export class ProfilingController {
       return;
     }
 
-    // A non-positive sampling interval is invalid; fall back to the configured
-    // base interval rather than passing 0/negative to the native profiler.
-    const requestedInterval = config.cpuProfiler.samplingInterval;
     const samplingInterval =
-      typeof requestedInterval === 'number' && requestedInterval > 0
-        ? requestedInterval
-        : this._baseOptions.callstackInterval;
+      toSamplingIntervalMicroseconds(
+        config.cpuProfiler.samplingInterval,
+        this._baseOptions.callstackInterval
+      ) / 1_000;
 
     const wasRunning = this._running !== null;
     if (this._running) {
@@ -243,7 +245,7 @@ export class ProfilingController {
     const requestedInterval = config.callgraphs.samplingInterval;
     const samplingInterval =
       typeof requestedInterval === 'number' && requestedInterval > 0
-        ? requestedInterval
+        ? toSamplingIntervalMicroseconds(requestedInterval) / 1_000
         : undefined;
 
     const probabilityApplied =

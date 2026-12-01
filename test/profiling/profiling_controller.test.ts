@@ -166,6 +166,32 @@ describe('ProfilingController', () => {
       assert.strictEqual(startCalls[0].callstackInterval, 250);
     });
 
+    it('restarts the CPU profiler only when the rounded or capped interval changes', async () => {
+      const controller = new ProfilingController({
+        ...BASE_OPTIONS,
+        callstackInterval: 1.001,
+      });
+      controller.startInitial(true);
+      for (const samplingInterval of [
+        1.0014,
+        0.0001,
+        0.001,
+        Infinity,
+        3_000_000,
+      ]) {
+        await controller.applyRemoteConfiguration(
+          remoteConfig({ cpu: true, samplingInterval })
+        );
+      }
+      assert.deepEqual(
+        startCalls.map((call) => call.callstackInterval),
+        [1.001, 0.001, 2_147_483.647]
+      );
+      assert.equal(startCalls[0].stop.mock.callCount(), 1);
+      assert.equal(startCalls[1].stop.mock.callCount(), 1);
+      assert.equal(startCalls[2].stop.mock.callCount(), 0);
+    });
+
     it('falls back to the base interval when none is supplied', async () => {
       const controller = new ProfilingController(BASE_OPTIONS);
       controller.startInitial(false);
@@ -391,12 +417,27 @@ describe('ProfilingController', () => {
       controller.startInitial(false);
 
       await controller.applyRemoteConfiguration(
-        remoteConfig({ callgraphs: true, callgraphsInterval: 5 })
+        remoteConfig({ callgraphs: true, callgraphsInterval: 1.0014 })
       );
 
       assert.deepStrictEqual(activeCalls, [
-        { active: true, samplingIntervalMs: 5 },
+        { active: true, samplingIntervalMs: 1.001 },
       ]);
+    });
+
+    it('applies callgraphs settings with a capped snapshot interval', async () => {
+      const controller = new ProfilingController(BASE_OPTIONS);
+      await controller.applyRemoteConfiguration(
+        remoteConfig({
+          callgraphs: true,
+          callgraphsInterval: 0.0001,
+          callgraphsProbability: 0.5,
+        })
+      );
+      assert.deepStrictEqual(activeCalls, [
+        { active: true, samplingIntervalMs: 0.001 },
+      ]);
+      assert.deepStrictEqual(probabilityCalls, [0.5]);
     });
 
     it('reconfigures the sampling interval while callgraphs stays on', async () => {

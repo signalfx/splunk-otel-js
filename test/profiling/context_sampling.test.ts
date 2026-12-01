@@ -645,7 +645,7 @@ describe(
         const expected =
           process.platform === 'win32' ? Math.max(1_000, requested) : requested;
         assert.equal(
-          extension.getSamplingIntervalMicroseconds!(handle),
+          extension.getSamplingIntervalMicroseconds(handle),
           expected
         );
         const profile = extension.stop(handle)!;

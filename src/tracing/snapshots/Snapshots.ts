@@ -14,7 +14,14 @@
  * limitations under the License.
  */
 import { Resource } from '@opentelemetry/resources';
-import { ensureProfilingContextManager, noopExtension } from '../../profiling';
+import {
+  capCollectionIntervalMs,
+  DEFAULT_COLLECTION_INTERVAL_MS,
+  ensureProfilingContextManager,
+  getEffectiveSamplingIntervalMs,
+  noopExtension,
+  toSamplingIntervalMicroseconds,
+} from '../../profiling';
 import { logProfilingError } from '../../profiling/diagnostics';
 import { getConfigBoolean, getConfigNumber } from '../../configuration';
 import { SnapshotSpanProcessor } from './SnapshotSpanProcessor';
@@ -37,6 +44,8 @@ export interface StartSnapshotProfilingOptions {
 
 type SnapshotProfilingOptions = Required<StartSnapshotProfilingOptions>;
 
+const DEFAULT_SNAPSHOT_SAMPLING_INTERVAL_MS = 1;
+
 // After the last snapshot has ended, keep the profiler running to avoid cold starts.
 const LINGER_PERIOD_MS = 60_000;
 
@@ -46,15 +55,16 @@ const LINGER_PERIOD_MS = 60_000;
 const SNAPSHOT_PROFILER_NAME = 'splunk-snapshot-profiler';
 
 function nativeSnapshotOptions(
-  samplingIntervalMs: number,
+  samplingIntervalMicroseconds: number,
   collectionIntervalMs: number
 ) {
-  const samplingIntervalMicroseconds = samplingIntervalMs * 1_000;
   return {
     name: SNAPSHOT_PROFILER_NAME,
     samplingIntervalMicroseconds,
     collectionIntervalMs,
-    maxSampleCutoffDelayMicroseconds: samplingIntervalMicroseconds / 2,
+    maxSampleCutoffDelayMicroseconds: Math.floor(
+      samplingIntervalMicroseconds / 2
+    ),
     recordDebugInfo: false,
     onlyFilteredStacktraces: true,
   };
@@ -75,7 +85,7 @@ export class SnapshotProfiler {
   collectionLoop: NodeJS.Timeout;
   stopTimeout: NodeJS.Timeout | undefined;
   readonly exporter: OtlpHttpProfilingExporter;
-  private _samplingIntervalMs: number;
+  private _requestedIntervalMicroseconds: number;
   private readonly _collectionIntervalMs: number;
   private _beginErrorLogged = false;
 
@@ -85,8 +95,13 @@ export class SnapshotProfiler {
       noopExtension()
   ) {
     this.active = options.active;
-    this._samplingIntervalMs = options.samplingIntervalMs;
-    this._collectionIntervalMs = options.collectionIntervalMs;
+    this._requestedIntervalMicroseconds = toSamplingIntervalMicroseconds(
+      options.samplingIntervalMs,
+      DEFAULT_SNAPSHOT_SAMPLING_INTERVAL_MS
+    );
+    this._collectionIntervalMs = capCollectionIntervalMs(
+      options.collectionIntervalMs
+    );
     // The exporter validates the endpoint here and loads its OTLP transport
     // on the first send, after tracing has started.
     this.exporter = new OtlpHttpProfilingExporter({
@@ -111,7 +126,7 @@ export class SnapshotProfiler {
         }
         try {
           if (this.extension.startCpuProfiler(this.profilerHandle)) {
-            this._recordEffectiveSamplingInterval(this._samplingIntervalMs);
+            this._recordEffectiveSamplingInterval();
           }
         } catch (error) {
           if (rootCount === 0) this._removeFilter(traceId);
@@ -152,8 +167,8 @@ export class SnapshotProfiler {
     // holds instead of allocating a duplicate.
     this.profilerHandle = this.extension.getOrCreateCpuProfiler(
       nativeSnapshotOptions(
-        options.samplingIntervalMs,
-        options.collectionIntervalMs
+        this._requestedIntervalMicroseconds,
+        this._collectionIntervalMs
       )
     );
     if (!Number.isInteger(this.profilerHandle) || this.profilerHandle < 0) {
@@ -164,7 +179,7 @@ export class SnapshotProfiler {
 
     this.collectionLoop = setInterval(() => {
       if (this.active) void this._collectAndExport('collect');
-    }, options.collectionIntervalMs);
+    }, this._collectionIntervalMs);
     this.collectionLoop.unref();
   }
 
@@ -199,13 +214,9 @@ export class SnapshotProfiler {
   private async _collectAndExport(action: 'collect' | 'stop') {
     try {
       const profile = this.extension[action](this.profilerHandle);
-      if (profile) {
-        this._recordEffectiveSamplingInterval(
-          action === 'stop'
-            ? this._samplingIntervalMs
-            : profile.samplingIntervalMicroseconds / 1_000
-        );
-        if (profile.stacktraces.length > 0) await this.exporter.send(profile);
+      this._recordEffectiveSamplingInterval();
+      if (profile && profile.stacktraces.length > 0) {
+        await this.exporter.send(profile);
       }
     } catch (error) {
       logProfilingError(
@@ -246,34 +257,31 @@ export class SnapshotProfiler {
   }
 
   get effectiveSamplingIntervalMs(): number | undefined {
-    const micros = this.extension.getSamplingIntervalMicroseconds?.(
-      this.profilerHandle
-    );
-    return micros === undefined ? undefined : micros / 1_000;
+    return getEffectiveSamplingIntervalMs(this.extension, this.profilerHandle);
   }
 
-  private _recordEffectiveSamplingInterval(fallbackMs?: number) {
-    if (profiler !== this) return;
-    const interval = this.effectiveSamplingIntervalMs ?? fallbackMs;
-    if (interval !== undefined && Number.isFinite(interval)) {
-      recordEffectiveState({ snapshotSamplingInterval: interval });
+  private _recordEffectiveSamplingInterval() {
+    if (profiler === this) {
+      recordEffectiveState({
+        snapshotSamplingInterval: this.effectiveSamplingIntervalMs,
+      });
     }
   }
 
   setSamplingInterval(samplingIntervalMs: number) {
-    if (this._samplingIntervalMs === samplingIntervalMs) {
+    const micros = toSamplingIntervalMicroseconds(
+      samplingIntervalMs,
+      this._requestedIntervalMicroseconds / 1_000
+    );
+    if (this._requestedIntervalMicroseconds === micros) {
       return;
     }
 
     this.extension.getOrCreateCpuProfiler(
-      nativeSnapshotOptions(samplingIntervalMs, this._collectionIntervalMs)
+      nativeSnapshotOptions(micros, this._collectionIntervalMs)
     );
-    this._samplingIntervalMs = samplingIntervalMs;
-    // Older addons only expose the actual recording interval at collection.
-    const idle = this.activeSnapshots === 0 && this.stopTimeout === undefined;
-    this._recordEffectiveSamplingInterval(
-      idle ? samplingIntervalMs : undefined
-    );
+    this._requestedIntervalMicroseconds = micros;
+    this._recordEffectiveSamplingInterval();
   }
 }
 
@@ -288,11 +296,14 @@ export function startSnapshotProfiling(options: StartSnapshotProfilingOptions) {
         'SPLUNK_SNAPSHOT_SAMPLING_INTERVAL',
         'SPLUNK_SNAPSHOT_PROFILER_SAMPLING_INTERVAL',
       ],
-      1
+      DEFAULT_SNAPSHOT_SAMPLING_INTERVAL_MS
     );
   const collectionIntervalMs =
     options.collectionIntervalMs ??
-    getConfigNumber('SPLUNK_CPU_PROFILER_COLLECTION_INTERVAL', 30_000);
+    getConfigNumber(
+      'SPLUNK_CPU_PROFILER_COLLECTION_INTERVAL',
+      DEFAULT_COLLECTION_INTERVAL_MS
+    );
 
   const active = options.active ?? true;
 
@@ -315,8 +326,7 @@ export function startSnapshotProfiling(options: StartSnapshotProfilingOptions) {
 
   recordEffectiveState({
     snapshotProfilerEnabled: isSnapshotProfilingActive(),
-    snapshotSamplingInterval:
-      profiler?.effectiveSamplingIntervalMs ?? samplingIntervalMs,
+    snapshotSamplingInterval: profiler?.effectiveSamplingIntervalMs,
   });
 }
 

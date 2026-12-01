@@ -149,6 +149,9 @@ The following config options can be set by passing them as tracing arguments to 
 
 ### Profiling
 
+Continuous and snapshot profilers collect every 30 seconds by default. The SDK
+caps the collection interval at 10 minutes.
+
 If your application or a dependency uses `SIGPROF` on Linux, set
 `SPLUNK_PROFILER_CONTEXT_SAMPLER=v8_interrupt` before starting Node.js 24 or
 later. Removing the last listener during signal sampling can terminate the
