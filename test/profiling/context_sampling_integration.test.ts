@@ -51,20 +51,31 @@ function snapshotParent(traceId: string, volume: 'highest' | 'off') {
   );
 }
 
+function spinForSampling() {
+  // Time spent off CPU can consume a wall-clock spin without running the workload.
+  const start = process.threadCpuUsage();
+  let elapsedMicros: number;
+  do {
+    spinMs(10);
+    const { user, system } = process.threadCpuUsage(start);
+    elapsedMicros = user + system;
+  } while (elapsedMicros < 75_000);
+}
+
 function selectedAfterAwait() {
-  spinMs(75);
+  spinForSampling();
 }
 
 function selectedTimerCallback() {
-  spinMs(75);
+  spinForSampling();
 }
 
 function unselectedAfterAwait() {
-  spinMs(75);
+  spinForSampling();
 }
 
 function unselectedTimerCallback() {
-  spinMs(75);
+  spinForSampling();
 }
 
 function assertCorrelatedSamples(
