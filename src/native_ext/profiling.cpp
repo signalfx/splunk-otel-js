@@ -1,4 +1,5 @@
 #include "profiling.h"
+#include "cpu_profile_stack_cache.h"
 #include "khash.h"
 #include "memory_profiling.h"
 #include "tinystl/vector.h"
@@ -740,6 +741,8 @@ v8::Local<v8::Array> makeStackLine(const v8::CpuProfileNode *node) {
 void ProfilingBuildStacktraces(Profiling *profiling, v8::CpuProfile *profile,
                                int32_t samplingIntervalMicros,
                                v8::Local<v8::Object> profilingData) {
+  auto *isolate = v8::Isolate::GetCurrent();
+  CpuProfileStackCache stacks(isolate, makeStackLine);
   auto jsTraces = Nan::New<v8::Array>();
   Nan::Set(profilingData, Nan::New("stacktraces").ToLocalChecked(), jsTraces);
 
@@ -784,36 +787,18 @@ void ProfilingBuildStacktraces(Profiling *profiling, v8::CpuProfile *profile,
 
     nextSampleTs += samplingIntervalNanos;
 
-    const v8::CpuProfileNode *sample = profile->GetSample(i);
-
-    auto stackTraceLines = Nan::New<v8::Array>();
-    int32_t stackTraceLineCount = 0;
-    Nan::Set(stackTraceLines, stackTraceLineCount++, makeStackLine(sample));
-
     int64_t monotonicDelta = monotonicTs - profiling->startTime;
     int64_t sampleTimestamp = profiling->wallStartTime + monotonicDelta;
-
-    const v8::CpuProfileNode *parent = sample->GetParent();
-    while (parent) {
-      const v8::CpuProfileNode *next = parent->GetParent();
-
-      // Skip the root node as it does not contain useful information.
-      if (next) {
-        Nan::Set(stackTraceLines, stackTraceLineCount++, makeStackLine(parent));
-      }
-
-      parent = next;
-    }
-
     char tsBuf[32];
     size_t tsLen = TimestampString(sampleTimestamp, tsBuf);
 
+    v8::HandleScope sampleScope(isolate);
     auto jsTrace = Nan::New<v8::Object>();
 
     Nan::Set(jsTrace, Nan::New<v8::String>("timestamp").ToLocalChecked(),
              Nan::New<v8::String>(tsBuf, tsLen).ToLocalChecked());
     Nan::Set(jsTrace, Nan::New<v8::String>("stacktrace").ToLocalChecked(),
-             stackTraceLines);
+             stacks.Get(profile->GetSample(i)));
 
 #if PROFILER_DEBUG_EXPORT
     char tpBuf[32];
