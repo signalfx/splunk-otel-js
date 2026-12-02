@@ -36,7 +36,8 @@ import {
 } from 'node:test';
 import { VOLUME_BAGGAGE_KEY } from '../../src/tracing/snapshots/SnapshotPropagator';
 import { start } from '../../src';
-import { cleanEnvironment, spinMs } from '../utils';
+import { spinForSampling } from '../profiling/integer_workload';
+import { cleanEnvironment } from '../utils';
 import { getEffectiveState } from '../../src/opamp/effective-state';
 import {
   setSnapshotProfilingActive,
@@ -142,7 +143,7 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
     assert.strictEqual(span.attributes['splunk.snapshot.profiling'], true);
 
     context.with(trace.setSpan(ROOT_CONTEXT, span), () => {
-      spinMs(100);
+      spinForSampling(100);
     });
 
     setSnapshotProfilingActive(true, 5);
@@ -152,12 +153,12 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
     assert.equal(getEffectiveState().snapshotSamplingInterval, 10);
 
     context.with(trace.setSpan(ROOT_CONTEXT, span), () => {
-      spinMs(100);
+      spinForSampling(100);
     });
     await collectAndCheckPeriod(10);
 
     context.with(trace.setSpan(ROOT_CONTEXT, span), () => {
-      spinMs(100);
+      spinForSampling(100);
     });
     span.end();
 
@@ -178,7 +179,7 @@ describe('snapshot profiling', { skip: NODE_MAJOR_VERSION < 20 }, () => {
     );
 
     context.with(trace.setSpan(ROOT_CONTEXT, span2), () => {
-      spinMs(100);
+      spinForSampling(100);
     });
 
     span2.end();

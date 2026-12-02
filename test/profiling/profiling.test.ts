@@ -36,7 +36,8 @@ import {
   ProfilingExporter,
 } from '../../src/profiling/types';
 
-import { cleanEnvironment, sleep, spinMs } from '../utils';
+import { cleanEnvironment, sleep } from '../utils';
+import { spinForSampling } from './integer_workload';
 import { clearResource, getDetectedResource } from '../../src/resource';
 
 describe('profiling', () => {
@@ -151,7 +152,7 @@ describe('profiling', () => {
         async () => {
           await new Promise<void>((resolve) => setImmediate(resolve));
           assert.strictEqual(trace.getActiveSpan(), span);
-          spinMs(3_000);
+          spinForSampling(3_000);
           span.end();
         }
       );

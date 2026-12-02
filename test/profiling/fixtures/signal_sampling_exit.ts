@@ -19,6 +19,7 @@ import { strict as assert } from 'node:assert';
 import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import { SigprofProfilingContextManager } from '../../../src/profiling/SigprofProfilingContextManager';
 import type { SignalSamplingExtension } from '../../../src/profiling/types';
+import { spinForSampling } from '../integer_workload';
 import { assertFunctionSamples } from '../signal_sampling_assertions';
 
 const extension: SignalSamplingExtension =
@@ -41,8 +42,7 @@ manager
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     (function hookFreeWork() {
-      const end = performance.now() + 100;
-      while (performance.now() < end) {}
+      spinForSampling(100);
     })();
     const profile = extension.collect(handle);
     assert.ok(profile);

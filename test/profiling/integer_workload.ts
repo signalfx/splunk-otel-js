@@ -14,30 +14,57 @@
  * limitations under the License.
  */
 
+const batchSize = 64 * 1024;
+// The minimum supported Node 22 release only exposes process-wide CPU time.
+const cpuUsage = process.threadCpuUsage ?? process.cpuUsage;
+
+function cpuMicroseconds() {
+  const { user, system } = cpuUsage();
+  return user + system;
+}
+
+function stepIntegerWork(value: number, iterations: number) {
+  for (let i = 0; i < iterations; i++) {
+    value ^= value << 13;
+    value ^= value >>> 17;
+    value ^= value << 5;
+  }
+  return value;
+}
+
+export function runForCpuTime(milliseconds: number, work: () => void) {
+  const deadline = cpuMicroseconds() + milliseconds * 1_000;
+  do {
+    work();
+  } while (cpuMicroseconds() < deadline);
+}
+
+let samplingChecksum = 1;
+export function spinForSampling(milliseconds: number) {
+  // Time spent off CPU must leave work for the sampler to see after resuming.
+  runForCpuTime(milliseconds, () => {
+    samplingChecksum = stepIntegerWork(samplingChecksum, batchSize);
+  });
+}
+
 // Calibrate before profiling starts: correlation workloads should not trigger
 // GC through repeated clock calls. Dedicated fixtures cover GC behavior.
 export function calibrateIntegerWork(targetMilliseconds: number): () => number {
   const maxIterations = 64 * 1024 * 1024;
-  let iterations = 64 * 1024;
+  let iterations = batchSize;
   let checksum = 1;
 
   function integerWork() {
-    let value = checksum;
-    for (let i = 0; i < iterations; i++) {
-      value ^= value << 13;
-      value ^= value >>> 17;
-      value ^= value << 5;
-    }
     // Preserve the result across calls so the arithmetic remains live.
-    checksum = value;
-    return value;
+    checksum = stepIntegerWork(checksum, iterations);
+    return checksum;
   }
 
   for (let warmup = 0; warmup < 4; warmup++) integerWork();
   for (let attempt = 0; attempt < 8; attempt++) {
-    const start = performance.now();
+    const start = cpuMicroseconds();
     integerWork();
-    const elapsed = performance.now() - start;
+    const elapsed = (cpuMicroseconds() - start) / 1_000;
     if (Math.abs(elapsed - targetMilliseconds) <= targetMilliseconds * 0.1)
       break;
     const estimate = Math.round(

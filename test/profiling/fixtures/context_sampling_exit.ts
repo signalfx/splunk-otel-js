@@ -19,6 +19,7 @@ import { strict as assert } from 'node:assert';
 import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import { V8InterruptProfilingContextManager } from '../../../src/profiling/V8InterruptProfilingContextManager';
 import type { ContextSamplingExtension } from '../../../src/profiling/types';
+import { spinForSampling } from '../integer_workload';
 
 const extension: ContextSamplingExtension =
   require('../../../src/native_ext').contextSampling;
@@ -39,8 +40,7 @@ manager
     await Promise.resolve();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     (function hookFreeBusyWork() {
-      const end = performance.now() + 100;
-      while (performance.now() < end) {}
+      spinForSampling(100);
     })();
 
     const profile = extension.collect(handle);

@@ -7,6 +7,7 @@ import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setImmediate } from 'node:timers/promises';
 import type { SignalSamplingExtension } from '../../../src/profiling/types';
+import { spinForSampling } from '../integer_workload';
 import { assertFunctionSamples } from '../signal_sampling_assertions';
 
 const extension: SignalSamplingExtension =
@@ -29,8 +30,7 @@ function register(span: SpanContext) {
 }
 
 function work() {
-  const end = performance.now() + 50;
-  while (performance.now() < end) {}
+  spinForSampling(50);
 }
 
 function saveFirstFrame() {

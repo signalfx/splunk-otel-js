@@ -32,7 +32,7 @@ import type {
   NativeProfilingOptions,
   ProfilingExtension,
 } from '../../src/profiling/types';
-import { calibrateIntegerWork } from './integer_workload';
+import { calibrateIntegerWork, spinForSampling } from './integer_workload';
 
 const nativeAddon = require('../../src/native_ext');
 const extension: ProfilingExtension = nativeAddon.contextSampling;
@@ -52,8 +52,7 @@ const firstContext = trace.setSpanContext(ROOT_CONTEXT, firstSpan);
 const secondContext = trace.setSpanContext(ROOT_CONTEXT, secondSpan);
 
 function spin(durationMs = 75) {
-  const end = performance.now() + durationMs;
-  while (performance.now() < end) {}
+  spinForSampling(durationMs);
 }
 
 async function countStackWalks(work: () => void) {

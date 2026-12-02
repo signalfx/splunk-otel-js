@@ -32,6 +32,7 @@ import type {
   ProfilingExtension,
   ProfilingStacktrace,
 } from '../../src/profiling/types';
+import { spinForSampling } from './integer_workload';
 
 const addon = require('../../src/native_ext');
 const filterLimitProfilerName = 'filter-limit';
@@ -58,8 +59,7 @@ const signalSupported =
   });
 
 function work(duration = 25) {
-  const end = performance.now() + duration;
-  while (performance.now() < end) {}
+  spinForSampling(duration);
 }
 
 function matching(profile: CpuProfile, name: string, filename?: string) {

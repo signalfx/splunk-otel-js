@@ -35,6 +35,7 @@ import type {
 } from '../../../src/profiling/types';
 import { snapshotProfiler } from '../../../src/tracing/snapshots/Snapshots';
 import { VOLUME_BAGGAGE_KEY } from '../../../src/tracing/snapshots/SnapshotPropagator';
+import { spinForSampling } from '../integer_workload';
 
 const missingSamplesExitCode = 2;
 
@@ -63,8 +64,7 @@ process.env.SPLUNK_SNAPSHOT_PROFILER_ENABLED = 'true';
 process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '1';
 
 function busyWork() {
-  const end = performance.now() + 500;
-  while (performance.now() < end) {}
+  spinForSampling(500);
 }
 
 function findMissingSamples(

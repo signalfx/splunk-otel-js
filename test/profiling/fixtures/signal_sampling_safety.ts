@@ -19,6 +19,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import { SigprofProfilingContextManager } from '../../../src/profiling/SigprofProfilingContextManager';
 import type { SignalSamplingExtension } from '../../../src/profiling/types';
+import { spinForSampling } from '../integer_workload';
 import { assertFunctionSamples } from '../signal_sampling_assertions';
 
 const extension: SignalSamplingExtension =
@@ -46,13 +47,11 @@ if (process.argv.includes('--expect-unsupported')) {
   const traced = trace.setSpanContext(ROOT_CONTEXT, expected);
 
   function beforeCollections() {
-    const end = performance.now() + 60;
-    while (performance.now() < end) {}
+    spinForSampling(60);
   }
 
   function afterCollections() {
-    const end = performance.now() + 60;
-    while (performance.now() < end) {}
+    spinForSampling(60);
   }
 
   manager.with(traced, () => {
@@ -99,8 +98,7 @@ if (process.argv.includes('--expect-unsupported')) {
       Array.prototype[Symbol.iterator] = unexpectedCall;
       Error.prepareStackTrace = unexpectedCall;
       (function modifiedMethodsWork() {
-        const end = performance.now() + 100;
-        while (performance.now() < end) {}
+        spinForSampling(100);
       })();
     } finally {
       Map.prototype.get = methods.mapGet;

@@ -27,7 +27,7 @@ import { after, afterEach, before, describe, it } from 'node:test';
 import type { TestContext } from 'node:test';
 import { loadExtension } from '../../src/profiling';
 import { SigprofProfilingContextManager } from '../../src/profiling/SigprofProfilingContextManager';
-import { calibrateIntegerWork } from './integer_workload';
+import { calibrateIntegerWork, runForCpuTime } from './integer_workload';
 import {
   assertFunctionSamples,
   assertIds,
@@ -602,7 +602,7 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
       });
       if (filtered) selectTrace(t, handle, firstSpan.traceId);
 
-      // These JS methods have the same names as V8's synthetic frames.
+      // Keep the literal V8 marker names on the leaves that execute the work.
       const work = {
         '(idle)'(end: number) {
           while (performance.now() < end) {}
@@ -615,7 +615,9 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
         },
       };
       for (const [name, fn] of Object.entries(work)) {
-        manager.with(firstContext, fn, undefined, performance.now() + 100);
+        manager.with(firstContext, () =>
+          runForCpuTime(100, () => fn(performance.now() + 5))
+        );
         const profile = extension.collect(handle)!;
         const samples = profile.stacktraces.filter(
           ({ stacktrace: [leaf] }) =>
@@ -647,12 +649,12 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     ] as const) {
       manager.with(context, function allocatingUnderSpan() {
         busyWork();
-        const deadline = performance.now() + 450;
-        for (let batch = 0; performance.now() < deadline; batch++) {
-          retained[batch % 4] = Array.from({ length: 20_000 }, (_, id) => ({
+        let batch = 0;
+        runForCpuTime(450, () => {
+          retained[batch++ % 4] = Array.from({ length: 20_000 }, (_, id) => ({
             id,
           }));
-        }
+        });
       });
 
       const all = extension.collect(continuous)!;

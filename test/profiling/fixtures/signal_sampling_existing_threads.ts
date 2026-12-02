@@ -19,6 +19,7 @@ import { pbkdf2 } from 'node:crypto';
 import { isMainThread, parentPort, Worker } from 'node:worker_threads';
 import type { SigprofProfilingContextManager } from '../../../src/profiling/SigprofProfilingContextManager';
 import type { SignalSamplingExtension } from '../../../src/profiling/types';
+import { spinForSampling } from '../integer_workload';
 import { assertFunctionSamples } from '../signal_sampling_assertions';
 
 type WorkerMessage =
@@ -41,8 +42,7 @@ async function workerMain() {
     await session.post('Profiler.start');
     port.postMessage({ type: 'started' });
     (function workerOnlyCpuWork() {
-      const end = performance.now() + 500;
-      while (performance.now() < end) {}
+      spinForSampling(500);
     })();
     const { profile } = await session.post('Profiler.stop');
     port.postMessage({
@@ -150,8 +150,7 @@ async function main() {
       worker.worker.postMessage('start');
       await worker.waitFor('started');
       manager.with(traced, function mainThreadCpuWork() {
-        const end = performance.now() + 250;
-        while (performance.now() < end) {}
+        spinForSampling(250);
       });
       const report = await worker.waitFor('completed');
       assert.ok(report.type === 'completed');

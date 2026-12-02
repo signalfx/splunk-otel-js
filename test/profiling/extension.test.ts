@@ -22,8 +22,7 @@ import {
   HeapProfileNode,
   ProfilingExtension,
 } from '../../src/profiling/types';
-import * as utils from '../utils';
-import { calibrateIntegerWork } from './integer_workload';
+import { calibrateIntegerWork, spinForSampling } from './integer_workload';
 
 const extension: ProfilingExtension =
   require('../../src/native_ext').profiling!;
@@ -141,7 +140,7 @@ describe('profiling native extension', () => {
     t.after(() => {
       extension.stop(handle);
     });
-    utils.spinMs(150);
+    spinForSampling(150);
     extension.getOrCreateCpuProfiler({
       name,
       samplingIntervalMicroseconds: 10_000,
@@ -149,7 +148,7 @@ describe('profiling native extension', () => {
     const fast = extension.collect(handle)!;
     assert.equal(fast.samplingIntervalMicroseconds, 1_000);
 
-    utils.spinMs(150);
+    spinForSampling(150);
     extension.getOrCreateCpuProfiler({
       name,
       samplingIntervalMicroseconds: 2_000,
@@ -180,7 +179,7 @@ describe('profiling native extension', () => {
     function activate(traceId: string, spanId: string) {
       const ctx = ROOT_CONTEXT.setValue(Symbol(), spanId);
       extension.enterContext(ctx, traceId, spanId);
-      utils.spinMs(100);
+      spinForSampling(100);
       extension.exitContext(ctx);
     }
 
@@ -219,7 +218,7 @@ describe('profiling native extension', () => {
       recordDebugInfo: false,
     });
 
-    utils.spinMs(200);
+    spinForSampling(200);
 
     const result = extension.collect(handle);
 

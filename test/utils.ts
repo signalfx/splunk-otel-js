@@ -65,11 +65,6 @@ export const cleanEnvironment = () => {
     });
 };
 
-export const spinMs = (ms: number) => {
-  const start = Date.now();
-  while (Date.now() - start < ms) {}
-};
-
 export const sleep = (ms: number) => {
   return new Promise((r) => setTimeout(r, ms));
 };

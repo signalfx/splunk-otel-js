@@ -21,6 +21,7 @@ import type {
   ContextSamplingExtension,
   ProfilingStacktrace,
 } from '../../../src/profiling/types';
+import { runForCpuTime, spinForSampling } from '../integer_workload';
 
 const extension: ContextSamplingExtension =
   require('../../../src/native_ext').contextSampling;
@@ -48,14 +49,13 @@ if (process.argv.includes('--expect-unsupported')) {
   manager.with(trace.setSpanContext(ROOT_CONTEXT, spanContext), () => {
     (function allocatingWork() {
       const retained = [];
-      const end = performance.now() + 200;
       let batch = 0;
-      while (performance.now() < end) {
+      runForCpuTime(200, () => {
         for (let i = 0; i < 1000; i++) {
           retained[i] = { value: `${batch}-${i}`.repeat(100) };
         }
         if (++batch % 10 === 0) gc();
-      }
+      });
       assert.ok(retained.length > 0);
     })();
 
@@ -84,8 +84,7 @@ if (process.argv.includes('--expect-unsupported')) {
         get: unexpectedCall,
       });
       (function modifiedPrototypeWork() {
-        const end = performance.now() + 100;
-        while (performance.now() < end) {}
+        spinForSampling(100);
       })();
     } finally {
       if (arrayIndex) Object.defineProperty(Array.prototype, '0', arrayIndex);

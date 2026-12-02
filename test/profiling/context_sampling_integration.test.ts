@@ -35,7 +35,8 @@ import type {
 } from '../../src/profiling/types';
 import { VOLUME_BAGGAGE_KEY } from '../../src/tracing/snapshots/SnapshotPropagator';
 import { snapshotProfiler } from '../../src/tracing/snapshots/Snapshots';
-import { cleanEnvironment, spinMs } from '../utils';
+import { cleanEnvironment } from '../utils';
+import { spinForSampling } from './integer_workload';
 
 function snapshotParent(traceId: string, volume: 'highest' | 'off') {
   return propagation.setBaggage(
@@ -51,31 +52,20 @@ function snapshotParent(traceId: string, volume: 'highest' | 'off') {
   );
 }
 
-function spinForSampling() {
-  // Time spent off CPU can consume a wall-clock spin without running the workload.
-  const start = process.threadCpuUsage();
-  let elapsedMicros: number;
-  do {
-    spinMs(10);
-    const { user, system } = process.threadCpuUsage(start);
-    elapsedMicros = user + system;
-  } while (elapsedMicros < 75_000);
-}
-
 function selectedAfterAwait() {
-  spinForSampling();
+  spinForSampling(75);
 }
 
 function selectedTimerCallback() {
-  spinForSampling();
+  spinForSampling(75);
 }
 
 function unselectedAfterAwait() {
-  spinForSampling();
+  spinForSampling(75);
 }
 
 function unselectedTimerCallback() {
-  spinForSampling();
+  spinForSampling(75);
 }
 
 function assertCorrelatedSamples(

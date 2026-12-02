@@ -20,6 +20,7 @@ import { strict as assert } from 'node:assert';
 import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import { SigprofProfilingContextManager } from '../../../src/profiling/SigprofProfilingContextManager';
 import type { SignalSamplingExtension } from '../../../src/profiling/types';
+import { spinForSampling } from '../integer_workload';
 import { assertFunctionSamples } from '../signal_sampling_assertions';
 
 const extension: SignalSamplingExtension =
@@ -40,8 +41,7 @@ function captureTemporaryContext() {
   const owner = trace.setSpanContext(ROOT_CONTEXT, first);
   const weakOwner = new WeakRef(owner);
   manager.with(owner, function temporaryOwnerWork() {
-    const end = performance.now() + 100;
-    while (performance.now() < end) {}
+    spinForSampling(100);
   });
   return weakOwner;
 }
@@ -79,8 +79,7 @@ async function main() {
     manager.with(
       trace.setSpanContext(ROOT_CONTEXT, second),
       function afterOwnerCollection() {
-        const end = performance.now() + 100;
-        while (performance.now() < end) {}
+        spinForSampling(100);
       }
     );
     const profile = extension.stop(handle);
