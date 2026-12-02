@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "context_sampling.h"
+#include "khash.h"
 #include "memory_profiling.h"
 #include "profiling_constants.h"
+#include "stack_array_cache.h"
 #include "trace_id_set.h"
 #include "util/modp_numtoa.h"
 #include "util/platform.h"
+#include "xxhash/xxhash.h"
 #include <nan.h>
 #include <node.h>
 #include <stdint.h>
@@ -33,6 +36,8 @@ struct Frame {
   int line;
   int column;
 };
+static_assert(sizeof(Frame) == 4 * sizeof(uint32_t) + 2 * sizeof(int),
+              "Bytewise stack comparison requires frames without padding");
 
 // One allocation owns the header, Frame array, and UTF-8 bytes. Offsets keep
 // the block relocatable, so a completed capture can be copied atomically into
@@ -45,6 +50,20 @@ struct Sample {
   uint32_t frameCount;
   bool hasContext;
 };
+
+// The stack key is the packed frames and strings following the sample header.
+khint_t StackHash(const Sample *sample) {
+  return static_cast<khint_t>(
+      XXH3_64bits(sample + 1, sample->byteSize - sizeof(Sample)));
+}
+
+bool SameStack(const Sample *left, const Sample *right) {
+  return left->frameCount == right->frameCount &&
+         left->byteSize == right->byteSize &&
+         memcmp(left + 1, right + 1, left->byteSize - sizeof(Sample)) == 0;
+}
+
+KHASH_INIT(StackIds, const Sample *, uint32_t, 1, StackHash, SameStack);
 
 struct Profiler {
   char name[64];
@@ -64,6 +83,7 @@ struct Profiler {
   size_t sampleCount;
   uint64_t droppedSamples;
   TraceIdSet::Table *filters;
+  khash_t(StackIds) *stackIds;
   Sample *firstSample;
   Sample *lastSample;
 };
@@ -103,6 +123,10 @@ v8::Local<v8::String> Decimal(int64_t value) {
 }
 
 void ClearSamples(Profiler *profiler) {
+  // Stack ID keys point into the sample list. Clear them before freeing it.
+  if (profiler->stackIds && kh_size(profiler->stackIds)) {
+    kh_clear(StackIds, profiler->stackIds);
+  }
   Sample *sample = profiler->firstSample;
   while (sample) {
     Sample *next = sample->next;
@@ -118,16 +142,6 @@ void ClearSamples(Profiler *profiler) {
 void Set(v8::Local<v8::Object> object, const char *key,
          v8::Local<v8::Value> value) {
   Nan::DefineOwnProperty(object, String(key), value);
-}
-
-void SetIndex(v8::Local<v8::Array> array, uint32_t index,
-              v8::Local<v8::Value> value) {
-  // All arrays are freshly allocated here. Define own data properties so
-  // modified Array.prototype setters cannot reenter the sampler during export.
-  array
-      ->CreateDataProperty(v8::Isolate::GetCurrent()->GetCurrentContext(),
-                           index, value)
-      .FromMaybe(false);
 }
 
 #if NODE_MAJOR_VERSION >= 24
@@ -414,11 +428,11 @@ void Cleanup(void *) {
     state.threadStarted = false;
   }
   state.storage.Reset();
-  for (size_t i = 0; i < state.profilerCount; i++) {
-    auto *profiler = &state.profilers[i];
-    ClearSamples(profiler);
-    TraceIdSet::Destroy(profiler->filters);
-    *profiler = {};
+  for (auto &profiler : state.profilers) {
+    ClearSamples(&profiler);
+    kh_destroy(StackIds, profiler.stackIds);
+    TraceIdSet::Destroy(profiler.filters);
+    profiler = {};
   }
   state.profilerCount = 0;
   free(state.capture);
@@ -658,6 +672,70 @@ NAN_METHOD(StartCpuProfiler) {
   info.GetReturnValue().Set(profiler && !profiler->running && Start(profiler));
 }
 
+v8::Local<v8::Array> BuildStack(const Sample *sample) {
+  auto frames = Nan::New<v8::Array>(static_cast<int>(sample->frameCount));
+  const auto *nativeFrames = reinterpret_cast<const Frame *>(sample + 1);
+  const auto *data = reinterpret_cast<const char *>(sample);
+  for (uint32_t j = 0; j < sample->frameCount; j++) {
+    const auto &frame = nativeFrames[j];
+    auto fields = Nan::New<v8::Array>(4);
+    SetIndex(fields, 0,
+             Nan::New(data + frame.fileOffset, static_cast<int>(frame.fileLength))
+                 .ToLocalChecked());
+    SetIndex(fields, 1,
+             Nan::New(data + frame.nameOffset, static_cast<int>(frame.nameLength))
+                 .ToLocalChecked());
+    SetIndex(fields, 2, Nan::New(frame.line));
+    SetIndex(fields, 3, Nan::New(frame.column));
+    SetIndex(frames, j, fields);
+  }
+  return frames;
+}
+
+v8::Local<v8::Array> StackForSample(const Sample *sample,
+                                    khash_t(StackIds) *ids,
+                                    const StackArrayCache &stacks) {
+  if (ids) {
+    int inserted;
+    const auto entry = kh_put(StackIds, ids, sample, &inserted);
+    if (inserted >= 0) {
+      auto &id = kh_val(ids, entry);
+      if (inserted > 0) id = kh_size(ids) - 1;
+      return stacks.GetOrCreate(id, [sample] { return BuildStack(sample); });
+    }
+  }
+  // Export the sample even if the native cache could not allocate.
+  return BuildStack(sample);
+}
+
+v8::Local<v8::Array> ConvertSamples(Profiler *profiler) {
+  auto samples = Nan::New<v8::Array>(static_cast<int>(profiler->sampleCount));
+  if (!profiler->firstSample) return samples;
+
+  if (!profiler->stackIds) {
+    profiler->stackIds = kh_init(StackIds);
+  }
+  auto *isolate = v8::Isolate::GetCurrent();
+  StackArrayCache stacks(isolate);
+  uint32_t index = 0;
+  for (const auto *sample = profiler->firstSample; sample; sample = sample->next) {
+    v8::HandleScope sampleScope(isolate);
+    auto entry = Nan::New<v8::Object>();
+    const int64_t timestamp =
+        profiler->wallStartTime + sample->timestamp - profiler->startTime;
+    Set(entry, "timestamp", Decimal(timestamp));
+    Set(entry, "stacktrace", StackForSample(sample, profiler->stackIds, stacks));
+    if (sample->hasContext) {
+      Set(entry, "traceId",
+          Nan::CopyBuffer(sample->context, 16).ToLocalChecked());
+      Set(entry, "spanId",
+          Nan::CopyBuffer(sample->context + 16, 8).ToLocalChecked());
+    }
+    SetIndex(samples, index++, entry);
+  }
+  return samples;
+}
+
 v8::Local<v8::Object> TakeProfile(Profiler *profiler) {
   // V8 allocation during conversion can service interrupts. Suppress captures
   // while traversing the sample buffer and avoid sampling the exporter itself.
@@ -668,39 +746,7 @@ v8::Local<v8::Object> TakeProfile(Profiler *profiler) {
   Set(result, "startTimeNanos", Decimal(profiler->wallStartTime));
   Set(result, "samplingIntervalMicroseconds",
       Nan::New(static_cast<int32_t>(profiler->activeInterval / 1000)));
-  auto samples = Nan::New<v8::Array>(static_cast<int>(profiler->sampleCount));
-  uint32_t index = 0;
-  for (const auto *sample = profiler->firstSample; sample; sample = sample->next) {
-    auto entry = Nan::New<v8::Object>();
-    const int64_t timestamp =
-        profiler->wallStartTime + sample->timestamp - profiler->startTime;
-    Set(entry, "timestamp", Decimal(timestamp));
-    auto frames = Nan::New<v8::Array>(static_cast<int>(sample->frameCount));
-    const auto *nativeFrames = reinterpret_cast<const Frame *>(sample + 1);
-    const auto *data = reinterpret_cast<const char *>(sample);
-    for (uint32_t j = 0; j < sample->frameCount; j++) {
-      const auto &frame = nativeFrames[j];
-      auto fields = Nan::New<v8::Array>(4);
-      SetIndex(fields, 0,
-               Nan::New(data + frame.fileOffset, static_cast<int>(frame.fileLength))
-                   .ToLocalChecked());
-      SetIndex(fields, 1,
-               Nan::New(data + frame.nameOffset, static_cast<int>(frame.nameLength))
-                   .ToLocalChecked());
-      SetIndex(fields, 2, Nan::New(frame.line));
-      SetIndex(fields, 3, Nan::New(frame.column));
-      SetIndex(frames, j, fields);
-    }
-    Set(entry, "stacktrace", frames);
-    if (sample->hasContext) {
-      Set(entry, "traceId",
-          Nan::CopyBuffer(sample->context, 16).ToLocalChecked());
-      Set(entry, "spanId",
-          Nan::CopyBuffer(sample->context + 16, 8).ToLocalChecked());
-    }
-    SetIndex(samples, index++, entry);
-  }
-  Set(result, "stacktraces", samples);
+  Set(result, "stacktraces", ConvertSamples(profiler));
   Set(result, "droppedSamples",
       Nan::New(static_cast<double>(profiler->droppedSamples)));
   ResetPeriod(profiler);

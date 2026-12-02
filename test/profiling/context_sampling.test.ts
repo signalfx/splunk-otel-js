@@ -24,6 +24,7 @@ import { Session } from 'node:inspector/promises';
 import { join } from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import type { TestContext } from 'node:test';
+import { runInThisContext } from 'node:vm';
 import { loadExtension } from '../../src/profiling';
 import { V8InterruptProfilingContextManager } from '../../src/profiling/V8InterruptProfilingContextManager';
 import type {
@@ -31,6 +32,7 @@ import type {
   NativeProfilingOptions,
   ProfilingExtension,
 } from '../../src/profiling/types';
+import { calibrateIntegerWork } from './integer_workload';
 
 const nativeAddon = require('../../src/native_ext');
 const extension: ProfilingExtension = nativeAddon.contextSampling;
@@ -551,6 +553,52 @@ describe(
       );
       manager.with(firstContext, spin);
       assert.equal(extension.stop(handle)!.stacktraces.length, 0);
+    });
+
+    it('reuses stacks across spans while preserving distinct caller columns', () => {
+      const busyWork = calibrateIntegerWork(75);
+      const callSites: (work: () => void) => void = runInThisContext(
+        '(function interruptSites(work) { work(); work(); })'
+      );
+      const run = () => callSites(busyWork);
+      const handle = start();
+      const [previous, next] = Array.from({ length: 2 }, () => {
+        for (const context of [firstContext, secondContext]) {
+          manager.with(context, run);
+        }
+        const samples = samplesIn(extension.collect(handle)!, 'interruptSites');
+        const firstByStack = new Map(
+          samples
+            .filter((s) => s.traceId?.toString('hex') === firstSpan.traceId)
+            .map((s) => [s.stacktrace, s])
+        );
+        const sharedColumns = new Set<number>();
+        for (const sample of samples) {
+          if (sample.traceId?.toString('hex') !== secondSpan.traceId) continue;
+          const first = firstByStack.get(sample.stacktrace);
+          if (!first) continue;
+          assert.equal(first.spanId?.toString('hex'), firstSpan.spanId);
+          assert.equal(sample.spanId?.toString('hex'), secondSpan.spanId);
+          assert.notEqual(sample.timestamp, first.timestamp);
+          const caller = sample.stacktrace.find(
+            (f) => f[1] === 'interruptSites'
+          )!;
+          sharedColumns.add(caller[3]);
+        }
+        assert.equal(
+          sharedColumns.size,
+          2,
+          'Expected a shared stack at each call site'
+        );
+        return new Set(samples.map((s) => s.stacktrace));
+      });
+
+      for (const stack of next) {
+        assert.ok(
+          !previous.has(stack),
+          'Expected each collection to own its stack arrays'
+        );
+      }
     });
 
     it('drains collected samples and reuses stopped profiler handles', () => {
