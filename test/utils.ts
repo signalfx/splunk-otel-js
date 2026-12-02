@@ -19,8 +19,10 @@ import {
   InstrumentType,
   MetricReader,
 } from '@opentelemetry/sdk-metrics';
+import { callWithTimeout, TimeoutError } from '@opentelemetry/core';
 import * as assert from 'assert';
 import * as childProcess from 'child_process';
+import { EventEmitter, once } from 'node:events';
 import * as util from 'util';
 import { Writable } from 'stream';
 import {
@@ -36,6 +38,7 @@ import { OTLPTraceExporter as OTLPGrpcTraceExporter } from '@opentelemetry/expor
 // eslint-disable-next-line n/no-extraneous-import
 import { OTLPMetricExporterBase } from '@opentelemetry/exporter-metrics-otlp-http';
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
+import type { ProfilingExporter } from '../src/profiling/types';
 import { clearResource, getDetectedResource } from '../src/resource';
 
 const isConfigVarEntry = (key: string) => {
@@ -70,6 +73,33 @@ export const spinMs = (ms: number) => {
 export const sleep = (ms: number) => {
   return new Promise((r) => setTimeout(r, ms));
 };
+
+export class TestProfilingExporter implements ProfilingExporter {
+  private readonly events = new EventEmitter();
+  private readonly firstExport = {
+    cpu: once(this.events, 'cpu'),
+    heap: once(this.events, 'heap'),
+  };
+
+  async send() {
+    this.events.emit('cpu');
+  }
+
+  async sendHeapProfile() {
+    this.events.emit('heap');
+  }
+
+  async waitForExport(kind: 'cpu' | 'heap') {
+    try {
+      await callWithTimeout(this.firstExport[kind], 5_000);
+    } catch (error) {
+      if (error instanceof TimeoutError) {
+        assert.fail(`Timed out waiting for ${kind} profile export`);
+      }
+      throw error;
+    }
+  }
+}
 
 export class TestMetricReader extends MetricReader {
   constructor(public temporality: AggregationTemporality) {
