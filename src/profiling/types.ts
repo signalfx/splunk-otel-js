@@ -31,7 +31,7 @@ export interface NativeProfilingOptions {
 export interface ProfilingStacktrace {
   /** Timestamp of the sample (nanoseconds since Unix epoch). */
   timestamp: string;
-  /** Formatted stacktrace. */
+  /** Treat the stack and its frames as read-only. */
   stacktrace: ProfilingStackFrame[];
   traceId?: Buffer;
   spanId?: Buffer;

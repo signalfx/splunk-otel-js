@@ -684,6 +684,45 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     }
   });
 
+  it('reuses stacks by call path while keeping timestamps and span IDs per sample', () => {
+    function leftCaller() {
+      busyWork();
+    }
+    function rightCaller() {
+      busyWork();
+    }
+
+    const handle = start();
+    for (const context of [firstContext, secondContext]) {
+      manager.with(context, leftCaller);
+      manager.with(context, rightCaller);
+    }
+    const profile = extension.collect(handle)!;
+    for (const caller of [leftCaller, rightCaller]) {
+      const samples = profile.stacktraces.filter(({ stacktrace }) =>
+        stacktrace.some((frame) => frame[1] === caller.name)
+      );
+      const firstByStack = new Map(
+        samples
+          .filter((s) => s.traceId?.toString('hex') === firstSpan.traceId)
+          .map((s) => [s.stacktrace, s])
+      );
+      const second = samples.find(
+        (s) =>
+          s.traceId?.toString('hex') === secondSpan.traceId &&
+          firstByStack.has(s.stacktrace)
+      );
+      assert.ok(
+        second,
+        `Expected both spans to reuse the stack in ${caller.name}`
+      );
+      const first = firstByStack.get(second.stacktrace)!;
+      assertIds(first, firstSpan);
+      assertIds(second, secondSpan);
+      assert.notEqual(first.timestamp, second.timestamp);
+    }
+  });
+
   it('drains collections and restarts a stopped handle without stale samples', () => {
     const handle = start();
     manager.with(firstContext, function beforeCollection() {

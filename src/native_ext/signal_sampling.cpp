@@ -41,10 +41,10 @@ constexpr size_t kMaxTokens = 65536;
 constexpr int kMaxStackFrames = 128;
 constexpr int kMaxStringBytes = 1024;
 
-void SetIndex(v8::Local<v8::Array> array, uint32_t index,
+void SetIndex(v8::Local<v8::Object> object, uint32_t index,
               v8::Local<v8::Value> value) {
-  array->CreateDataProperty(v8::Isolate::GetCurrent()->GetCurrentContext(),
-                            index, value).FromMaybe(false);
+  object->CreateDataProperty(v8::Isolate::GetCurrent()->GetCurrentContext(),
+                             index, value).FromMaybe(false);
 }
 
 // SIGPROF runs on the sampled isolate thread. Block it while publishing native
@@ -789,6 +789,27 @@ v8::Local<v8::Array> Frame(const v8::CpuProfileNode *node) {
   return frame;
 }
 
+v8::Local<v8::Array> StackForLeaf(const v8::CpuProfileNode *leaf,
+                                  v8::Local<v8::Object> stacksByLeaf) {
+  if (!leaf) return Nan::New<v8::Array>();
+  const uint32_t id = leaf->GetNodeId();
+  v8::Local<v8::Value> cached;
+  if (Nan::Get(stacksByLeaf, id).ToLocal(&cached) && cached->IsArray()) {
+    return cached.As<v8::Array>();
+  }
+
+  auto frames = Nan::New<v8::Array>();
+  uint32_t depth = 0;
+  const auto *node = leaf;
+  while (node && depth < kMaxStackFrames) {
+    const auto *parent = node->GetParent();
+    if (node == leaf || parent) SetIndex(frames, depth++, Frame(node));
+    node = parent;
+  }
+  SetIndex(stacksByLeaf, id, frames);
+  return frames;
+}
+
 v8::Local<v8::String> Timestamp(int64_t value) {
   char buffer[24];
   const size_t length = modp_litoa10(value, buffer);
@@ -811,6 +832,9 @@ v8::Local<v8::Object> Convert(Profiler *profiler, v8::CpuProfile *profile,
   const int64_t started = HrTime();
   auto result = Nan::New<v8::Object>();
   auto traces = Nan::New<v8::Array>();
+  // Use a null prototype so lookups only find leaf IDs we cached.
+  auto stacksByLeaf = v8::Object::New(
+      state.isolate, v8::Null(state.isolate), nullptr, nullptr, 0);
   uint32_t output = 0;
   uint64_t unmatched = 0;
   for (int i = 0; i < profile->GetSamplesCount(); ++i) {
@@ -834,21 +858,11 @@ v8::Local<v8::Object> Convert(Profiler *profiler, v8::CpuProfile *profile,
         matched && match->hasContext && match->selected;
     if (profiler->activeFiltered && !attachTraceContext) continue;
 
+    v8::HandleScope sampleScope(state.isolate);
     auto trace = Nan::New<v8::Object>();
     Set(trace, "timestamp", Timestamp(profiler->wallStartTime +
         (time - profiler->startTime) * 1000));
-    auto frames = Nan::New<v8::Array>();
-    uint32_t depth = 0;
-    const auto *node = profile->GetSample(i);
-
-    while (node && depth < kMaxStackFrames) {
-      if (depth == 0 || node->GetParent()) {
-        SetIndex(frames, depth++, Frame(node));
-      }
-      node = node->GetParent();
-    }
-
-    Set(trace, "stacktrace", frames);
+    Set(trace, "stacktrace", StackForLeaf(profile->GetSample(i), stacksByLeaf));
     if (attachTraceContext) {
       const auto &traceContext = match->traceContext;
       Set(trace, "traceId",
