@@ -93,7 +93,7 @@ jobs:
             npm ci --ignore-scripts
             node /usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild --nodedir=/usr/local
             npm run compile
-            node --require ts-node/register/transpile-only --test --test-concurrency=1 \
+            node test/runner.js --test-concurrency=1 \
               test/profiling/context_sampling.test.ts \
               test/profiling/context_sampling_integration.test.ts \
               test/profiling/signal_sampling.test.ts \

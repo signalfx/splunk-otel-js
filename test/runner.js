@@ -1,4 +1,4 @@
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -63,12 +63,73 @@ const args = [
   ...testFiles,
 ];
 
+const timeoutMs = Number(process.env.TEST_RUNNER_TIMEOUT_MS ?? 10 * 60_000);
+if (
+  !Number.isInteger(timeoutMs) ||
+  timeoutMs < 1 ||
+  timeoutMs > 2_147_483_647
+) {
+  throw new RangeError(
+    'TEST_RUNNER_TIMEOUT_MS must be an integer between 1 and 2147483647'
+  );
+}
+
 console.log(args);
+const isWindows = process.platform === 'win32';
+const testProcess = spawn(process.execPath, args, {
+  // A separate POSIX process group lets the deadline reach blocked workers.
+  detached: !isWindows,
+  stdio: ['ignore', 'inherit', 'inherit'],
+  windowsHide: true,
+});
 
-const testProcess = spawn('node', args);
+let stopping = false;
+function stopRun(message, exitCode = 1) {
+  if (stopping) return;
+  stopping = true;
+  process.exitCode = exitCode;
+  console.error(message);
 
-testProcess.stdout.pipe(process.stdout);
-testProcess.stderr.pipe(process.stderr);
-testProcess.on('exit', (code) => {
-  process.exit(code);
+  const pid = testProcess.pid;
+  if (!pid) return;
+  try {
+    if (!isWindows) {
+      process.kill(-pid, 'SIGKILL');
+    } else if (
+      testProcess.exitCode === null &&
+      testProcess.signalCode === null
+    ) {
+      execFileSync('taskkill.exe', ['/pid', String(pid), '/t', '/f'], {
+        timeout: 5_000,
+        windowsHide: true,
+      });
+    }
+  } catch (error) {
+    if (error.code !== 'ESRCH') {
+      console.error(
+        `Could not terminate the test process tree: ${error.message}`
+      );
+      if (!testProcess.kill('SIGKILL')) testProcess.unref();
+    }
+  }
+}
+
+const deadline = setTimeout(
+  () => stopRun(`Test run timed out after ${timeoutMs} ms`),
+  timeoutMs
+).unref();
+function onSignal(signal) {
+  stopRun(`Test run interrupted by ${signal}`, signal === 'SIGINT' ? 130 : 143);
+}
+process.on('SIGINT', onSignal);
+process.on('SIGTERM', onSignal);
+testProcess.once('error', (error) =>
+  stopRun(`Failed to run node --test: ${error.message}`)
+);
+testProcess.once('close', (code, signal) => {
+  clearTimeout(deadline);
+  process.off('SIGINT', onSignal);
+  process.off('SIGTERM', onSignal);
+  if (signal) stopRun(`node --test terminated by ${signal}`);
+  else if (!stopping) process.exitCode = code ?? 1;
 });
