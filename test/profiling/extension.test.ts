@@ -277,7 +277,7 @@ describe('profiling native extension', () => {
     extension.stop(handle);
   });
 
-    it('reuses deep stacks within each compatibility profile', (t) => {
+  it('reuses deep stacks within each compatibility profile', (t) => {
     const busyWork = calibrateIntegerWork(45);
     function deepCaller(depth: number): number {
       return depth === 0 ? busyWork() : 1 + deepCaller(depth - 1);
