@@ -59,7 +59,9 @@ Object.defineProperty(process, 'platform', {
 delete process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER;
 // Simulate a runtime whose signal reader is unavailable, using the real host's
 // interrupt sampler for the complete SDK/export lifecycle.
-if (platform === 'linux') nativeAddon.signalSampling.isSupported = () => false;
+if (platform === 'linux' || platform === 'darwin') {
+  nativeAddon.signalSampling.isSupported = () => false;
+}
 process.env.SPLUNK_SNAPSHOT_PROFILER_ENABLED = 'true';
 process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '1';
 

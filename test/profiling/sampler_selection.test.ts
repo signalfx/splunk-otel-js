@@ -97,15 +97,20 @@ describe('profiling context sampler selection', () => {
     [18, 'linux', true, 'profiling'],
     [22, 'linux', true, 'profiling'],
     [22, 'win32', false, 'profiling'],
-    [22, 'darwin', false, 'profiling'],
+    [22, 'darwin', true, 'profiling'],
     [24, 'linux', true, 'signalSampling'],
     [24, 'linux', false, 'contextSampling'],
     [24, 'win32', true, 'contextSampling'],
-    [24, 'darwin', true, 'contextSampling'],
+    [24, 'darwin', true, 'signalSampling'],
+    [24, 'darwin', false, 'contextSampling'],
     [25, 'linux', true, 'signalSampling'],
     [25, 'linux', false, 'contextSampling'],
+    [25, 'darwin', true, 'signalSampling'],
+    [25, 'darwin', false, 'contextSampling'],
     [26, 'linux', true, 'signalSampling'],
     [26, 'linux', false, 'contextSampling'],
+    [26, 'darwin', true, 'signalSampling'],
+    [26, 'darwin', false, 'contextSampling'],
     [27, 'linux', false, 'contextSampling'],
   ] as const) {
     it(`automatically selects ${backend} on Node ${node} ${os} (signal support: ${supported})`, () => {
@@ -122,11 +127,13 @@ describe('profiling context sampler selection', () => {
     [' V8_INTERRUPT\t', 'contextSampling'],
     [' signal ', 'signalSampling'],
   ] as const) {
-    it(`honors the ${JSON.stringify(override)} override on supported Linux runtimes`, () => {
+    it(`honors the ${JSON.stringify(override)} override on supported Linux and macOS runtimes`, () => {
       process.env[samplerVariable] = override;
       for (const node of [24, 25, 26]) {
-        runtime(node, 'linux', true);
-        assert.strictEqual(loadExtension(), nativeAddon[backend]);
+        for (const os of ['linux', 'darwin'] as const) {
+          runtime(node, os, true);
+          assert.strictEqual(loadExtension(), nativeAddon[backend]);
+        }
       }
     });
   }
@@ -199,7 +206,7 @@ describe('profiling context sampler selection', () => {
       [22, 'linux', true],
       [24, 'linux', false],
       [24, 'win32', true],
-      [24, 'darwin', true],
+      [24, 'darwin', false],
       [25, 'linux', false],
       [26, 'linux', false],
       [27, 'linux', false],

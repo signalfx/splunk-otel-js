@@ -50,7 +50,7 @@ const runtimeVariables: Record<string, unknown> = process.config.variables;
 const supported =
   ((nodeMajor === 24 && v8Major === 13) ||
     ([25, 26].includes(nodeMajor) && v8Major === 14)) &&
-  process.platform === 'linux' &&
+  ['linux', 'darwin'].includes(process.platform) &&
   ['x64', 'arm64'].includes(process.arch) &&
   [
     'v8_enable_pointer_compression',
@@ -109,43 +109,58 @@ it(
   }
 );
 
+function buildSignalTestAddon(t: TestContext) {
+  const nodeDir =
+    process.env.npm_config_nodedir ?? resolve(dirname(process.execPath), '..');
+  const headers = join(nodeDir, 'include/node');
+  if (!existsSync(join(headers, 'node.h'))) {
+    t.skip('Requires Node development headers');
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'sigprof-ownership-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const addon = join(dir, 'ownership.node');
+  const native = resolve(__dirname, '../../src/native_ext');
+  const build = spawnSync(
+    process.env.CXX ?? 'c++',
+    [
+      '-std=c++20',
+      '-shared',
+      ...(process.platform === 'darwin'
+        ? [
+            '-arch',
+            process.arch === 'x64' ? 'x86_64' : process.arch,
+            '-undefined',
+            'dynamic_lookup',
+          ]
+        : []),
+      '-fPIC',
+      '-fvisibility=hidden',
+      `-I${headers}`,
+      `-I${native}`,
+      join(native, 'signal_context_reader.cpp'),
+      join(__dirname, 'fixtures/signal_reader_ownership.cpp'),
+      '-o',
+      addon,
+    ],
+    { encoding: 'utf8' }
+  );
+  if ((build.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+    t.skip('Requires a C++ compiler');
+    return;
+  }
+  assert.ifError(build.error);
+  assert.equal(build.status, 0, build.stderr);
+  return addon;
+}
+
 it(
   'reads the ALS token only with isolate ownership and skips live lookups during GC',
   { skip: !supported },
   (t) => {
-    const nodeDir =
-      process.env.npm_config_nodedir ??
-      resolve(dirname(process.execPath), '..');
-    const headers = join(nodeDir, 'include/node');
-    if (!existsSync(join(headers, 'node.h')))
-      return t.skip('Requires Node development headers');
-
-    const dir = mkdtempSync(join(tmpdir(), 'sigprof-ownership-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const addon = join(dir, 'ownership.node');
-    const native = resolve(__dirname, '../../src/native_ext');
-    const build = spawnSync(
-      process.env.CXX ?? 'c++',
-      [
-        '-std=c++20',
-        '-shared',
-        '-fPIC',
-        '-fvisibility=hidden',
-        `-I${headers}`,
-        `-I${native}`,
-        join(native, 'signal_context_reader.cpp'),
-        join(__dirname, 'fixtures/signal_reader_ownership.cpp'),
-        '-o',
-        addon,
-      ],
-      { encoding: 'utf8' }
-    );
-    if ((build.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
-      return t.skip('Requires a C++ compiler');
-    }
-    assert.ifError(build.error);
-    assert.equal(build.status, 0, build.stderr);
-
+    const addon = buildSignalTestAddon(t);
+    if (!addon) return;
     const { initializeReader, checkOwnership } = require(addon);
     const storage = new AsyncLocalStorage();
     storage.run(1, () => initializeReader(storage));
@@ -879,8 +894,14 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     assert.match(output, /signal sampling completed without hooks/);
   });
 
-  it('preserves application changes to the SIGPROF handler across stop and collection', () => {
-    runFixture('signal_sampling_handler.ts');
+  it('preserves application changes to the SIGPROF handler across stop and collection', (t) => {
+    if (process.platform === 'darwin') {
+      const addon = buildSignalTestAddon(t);
+      if (!addon) return;
+      runFixture('signal_sampling_handler.ts', [], [addon]);
+    } else {
+      runFixture('signal_sampling_handler.ts');
+    }
   });
 
   it('forwards profiler signals on threads created before and after addon loading', () => {

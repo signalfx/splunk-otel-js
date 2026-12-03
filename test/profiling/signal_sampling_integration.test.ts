@@ -42,7 +42,7 @@ const runtimeVariables: Record<string, unknown> = process.config.variables;
 const supported =
   ((nodeMajor === 24 && v8Major === 13) ||
     ([25, 26].includes(nodeMajor) && v8Major === 14)) &&
-  process.platform === 'linux' &&
+  ['linux', 'darwin'].includes(process.platform) &&
   ['x64', 'arm64'].includes(process.arch) &&
   [
     'v8_enable_pointer_compression',
@@ -82,8 +82,6 @@ it(
     busyWork = calibrateIntegerWork(60);
     const previousEnvironment = { ...process.env };
     cleanEnvironment();
-    // On a supported Linux runtime the default must select both the signal
-    // manager and the same native backend for continuous and snapshot profiles.
     delete process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER;
     process.env.SPLUNK_SNAPSHOT_PROFILER_ENABLED = 'true';
     process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '1';

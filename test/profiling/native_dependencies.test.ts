@@ -130,3 +130,29 @@ it(
     t.diagnostic(`Inspected ${binary}`);
   }
 );
+
+it(
+  'the macOS SIGPROF addon resolves symbols when loaded',
+  { skip: process.platform !== 'darwin' },
+  (t) => {
+    if (!require('../../src/native_ext').signalSampling.isSupported()) return;
+    const binary: string = require('node-gyp-build').path(
+      resolve(__dirname, '../..')
+    );
+    const result = spawnSync('otool', ['-hvl', binary], { encoding: 'utf8' });
+    if (
+      (result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+    ) {
+      t.skip('Requires otool to inspect Mach-O bindings');
+      return;
+    }
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const lazySize = /^\s*lazy_bind_size\s+(\d+)$/m.exec(result.stdout);
+    assert.ok(
+      /\b(BINDATLOAD|LC_DYLD_CHAINED_FIXUPS)\b/.test(result.stdout) ||
+        lazySize?.[1] === '0',
+      `macOS addon ${binary} must resolve symbols at load time before SIGPROF can run`
+    );
+  }
+);

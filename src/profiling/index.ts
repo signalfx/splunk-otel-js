@@ -404,7 +404,12 @@ function loadSamplingBackend():
     : 'Unable to load extension. Profiling data will not be reported';
   try {
     const addon = require('../native_ext');
-    if (override === 'signal' || (override === undefined && nodeMajor >= 24)) {
+    const signalPlatform =
+      process.platform === 'linux' || process.platform === 'darwin';
+    if (
+      override === 'signal' ||
+      (override === undefined && nodeMajor >= 24 && signalPlatform)
+    ) {
       const unsupportedOptions = unsupportedSignalRuntimeOptions();
       const signalExtension = addon.signalSampling as
         | SignalSamplingExtension
@@ -413,7 +418,7 @@ function loadSamplingBackend():
       // layout options too before selecting its manager or registering ALS.
       const signalSupported =
         nodeMajor >= 24 &&
-        process.platform === 'linux' &&
+        signalPlatform &&
         unsupportedOptions.length === 0 &&
         typeof signalExtension?.setContextStorage === 'function' &&
         typeof signalExtension.clearContextStorage === 'function' &&

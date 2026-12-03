@@ -25,8 +25,16 @@ const extension: SignalSamplingExtension =
   require('../../../src/native_ext').signalSampling;
 const options = { name: 'handler', samplingIntervalMicroseconds: 10_000_000 };
 const listener = () => {};
+const darwinProbe:
+  | {
+      sigprofDisposition(): 'default' | 'ignored' | 'handler';
+      withPendingSigprof(callback: () => void): void;
+    }
+  | undefined =
+  process.platform === 'darwin' ? require(process.argv[2]) : undefined;
 
 function kernelHasHandler(): boolean {
+  if (darwinProbe) return darwinProbe.sigprofDisposition() === 'handler';
   const status = readFileSync('/proc/self/status', 'utf8');
   const caught = /^SigCgt:\s*([0-9a-f]+)$/im.exec(status);
   assert.ok(caught);
@@ -120,6 +128,11 @@ async function main() {
     await verifyLastStop();
     await verifyCollection();
     await verifyInspectorStoppedFirst();
+    if (darwinProbe) {
+      const handle = extension.start(options);
+      darwinProbe.withPendingSigprof(() => assert.ok(extension.stop(handle)));
+      assert.equal(darwinProbe.sigprofDisposition(), 'default');
+    }
   } finally {
     process.off('SIGPROF', listener);
     manager.disable();

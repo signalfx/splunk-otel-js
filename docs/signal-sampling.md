@@ -7,7 +7,7 @@ and its JavaScript callers.
 
 ## Applications that use SIGPROF
 
-On Linux, the `SIGPROF` handler is shared by the entire process. If an
+On Linux and macOS, the `SIGPROF` handler is shared by the entire process. If an
 application adds a listener with `process.on('SIGPROF', handler)` while the
 `signal` sampler is running, the listener can receive V8’s sampling ticks and
 the profiler can miss stacks. Removing the last listener can restore the
@@ -18,7 +18,7 @@ when it fires, so this can happen before the first profile collection.
 If your application or a dependency handles `SIGPROF` in JavaScript or native
 code, set `SPLUNK_PROFILER_CONTEXT_SAMPLER=v8_interrupt` before starting
 Node.js 24 or later. Both continuous profiling and trace snapshots will use
-V8 interrupts. On earlier supported Node.js versions, the Linux `compatibility`
+V8 interrupts. On earlier supported Node.js versions, the `compatibility`
 sampler also uses `SIGPROF`. Keep CPU profiling and trace snapshots disabled
 on those versions if your application needs the signal. [Interrupt sampler](context-sampling.md)
 
@@ -42,15 +42,15 @@ registration error and skips profiling.
 
 | Default sampler | Runtime |
 | --- | --- |
-| `signal` | Eligible Linux x64 or little-endian ARM64 builds (glibc or musl) on Node.js 24 with V8 13 or Node.js 25–26 with V8 14. |
-| `v8_interrupt` | Other Node.js 24+ runtimes, including macOS and Windows. Captures JavaScript stacks when V8 services an interrupt. |
+| `signal` | Eligible macOS and Linux x64 or little-endian ARM64 builds on Node.js 24 with V8 13 or Node.js 25–26 with V8 14. Linux supports glibc and musl. |
+| `v8_interrupt` | Other Node.js 24+ runtimes, including Windows. Captures JavaScript stacks when V8 services an interrupt. |
 | `compatibility` | Supported Node.js versions below 24, even with experimental async context frames enabled. Matches V8 stacks to span activations recorded through `async_hooks`. |
 
 SIGPROF reads V8’s private map and boxed-number layouts and requires pointer
 compression, V8 sandboxing, and map packing to be disabled. Set `SPLUNK_PROFILER_CONTEXT_SAMPLER`
-at startup to override the default (values are case-insensitive). If the
-platform or V8 build flags rule out `signal`, the SDK logs the reason and uses
-the runtime’s fallback even for an explicit `signal` override.
+at startup to override the default (values are case-insensitive). If the platform
+or V8 build flags rule out `signal`, the SDK logs the reason and uses the fallback
+even for an explicit override.
 [Selection logic](../src/profiling/index.ts) · [Interrupt sampler](context-sampling.md)
 
 ## How a stack gets its span
@@ -96,9 +96,10 @@ Two counters are available on the native `CpuProfile` before export.
 
 ## Native allocation and binary compatibility
 
-The signal handler uses preallocated storage. Linux builds resolve addon
-symbols at load time (`-Wl,-z,now`) and avoid a dependency on `libstdc++`.
-Run the focused tests from a built checkout on a supported Linux runtime.
+The signal handler uses preallocated storage. Linux and macOS builds resolve
+addon symbols at load time. Linux builds also avoid a dependency on
+`libstdc++`. Run the focused tests from a built checkout on a supported Linux
+or macOS runtime.
 
 ```sh
 npm test -- signal_sampling sampler_selection native_dependencies snapshot_profiling --test-concurrency=1

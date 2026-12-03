@@ -7,8 +7,8 @@ carries the IDs across `await`, timers, and nested scopes without registering
 
 ## When it runs
 
-On Node.js 24+, this is the default on Windows, macOS, and Linux builds where
-SIGPROF sampling is unavailable. The native addon reads the IDs from Node’s
+On Node.js 24+, this is the default when SIGPROF sampling is unavailable,
+including on Windows. The native addon reads the IDs from Node’s
 internal `AsyncContextFrame`, enabled by default. With `--no-async-context-frame`,
 the SDK logs an error and skips interrupt profiling. [Sampler defaults by platform](signal-sampling.md#minimum-nodejs-version)
 

@@ -22,9 +22,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <v8-profiler.h>
-#if defined(__linux__)
+#if SPLUNK_SIGNAL_SAMPLING_SUPPORTED
 #include <signal.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#include <pthread.h>
+#else
 #include <time.h>
+#endif
 #endif
 
 namespace Splunk {
@@ -42,6 +47,13 @@ constexpr size_t kMaxTokens = 65536;
 constexpr int kMaxStackFrames = 128;
 constexpr int kMaxStringBytes = 1024;
 
+#if defined(__APPLE__)
+// Darwin's sigprocmask can change the masks of other threads.
+constexpr auto SetSignalMask = pthread_sigmask;
+#else
+constexpr auto SetSignalMask = sigprocmask;
+#endif
+
 // SIGPROF runs on the sampled isolate thread. Block it while publishing native
 // registry/buffer changes. The signal handler never waits for a lock, allocates
 // memory, creates handles, or runs JavaScript.
@@ -51,9 +63,9 @@ class BlockSignal {
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGPROF);
-    sigprocmask(SIG_BLOCK, &set, &previous_);
+    SetSignalMask(SIG_BLOCK, &set, &previous_);
   }
-  ~BlockSignal() { sigprocmask(SIG_SETMASK, &previous_, nullptr); }
+  ~BlockSignal() { SetSignalMask(SIG_SETMASK, &previous_, nullptr); }
  private:
   sigset_t previous_;
 };
@@ -144,6 +156,25 @@ struct sigaction previousAction;
 struct sigaction actionBeforeV8Start;
 bool handlerInstalled = false;
 Handler knownV8Handler = nullptr;
+
+#if defined(__APPLE__)
+// Darwin can allocate thread_local storage on first access, including on
+// another thread whose signal we only need to forward to V8.
+pthread_t sampledThread = nullptr;
+static_assert(__atomic_always_lock_free(sizeof(pthread_t), nullptr),
+              "Signal thread lookup requires lock-free pointers");
+mach_timebase_info_data_t sampleTimebase{};
+
+State *SampledState() noexcept {
+  const auto owner = __atomic_load_n(&sampledThread, __ATOMIC_ACQUIRE);
+  return owner && pthread_self() == owner ? &state : nullptr;
+}
+
+void SetSampledState(State *current) noexcept {
+  __atomic_store_n(&sampledThread, current ? pthread_self() : nullptr,
+                   __ATOMIC_RELEASE);
+}
+#else
 // glibc's dynamic TLS lookup can allocate on first access in another thread.
 // musl prepares TLS for all threads at dlopen/pthread_create, making its normal
 // lookup signal-safe; it rejects initial-exec TLS in a dlopened addon.
@@ -151,6 +182,11 @@ Handler knownV8Handler = nullptr;
 __attribute__((tls_model("initial-exec")))
 #endif
 thread_local State *sampledState = nullptr;
+
+State *SampledState() noexcept { return sampledState; }
+
+void SetSampledState(State *current) noexcept { sampledState = current; }
+#endif
 
 const TraceContext *ResolveToken(const State &current,
                                  SignalContextReader::Token token) noexcept {
@@ -169,7 +205,7 @@ void SetGcPhase(State &current, GcPhase phase) noexcept {
 }
 
 void BeforeGC(v8::Isolate *, v8::GCType, v8::GCCallbackFlags) {
-  auto *current = sampledState;
+  auto *current = SampledState();
   if (!current) return;
 
   // A signal during capture must see an empty cache until both IDs are ready.
@@ -188,8 +224,8 @@ void BeforeGC(v8::Isolate *, v8::GCType, v8::GCCallbackFlags) {
 }
 
 void AfterGC(v8::Isolate *, v8::GCType, v8::GCCallbackFlags) {
-  if (sampledState) {
-    SetGcPhase(*sampledState, GcPhase::Inactive);
+  if (auto *current = SampledState()) {
+    SetGcPhase(*current, GcPhase::Inactive);
   }
 }
 
@@ -209,11 +245,21 @@ const TraceContext *ReadTraceContext(const State &current) noexcept {
 }
 
 int64_t MonotonicMicros() noexcept {
-  // Match V8's Linux sample clock by truncating to microseconds and adding 1.
-  // See TimeTicks::Now() in deps/v8/src/base/platform/time.cc (Node 24-26).
+  // Match V8's TimeTicks::Now() exactly, including truncation order and +1.
+#if defined(__APPLE__)
+  const uint64_t ticks = mach_absolute_time();
+#if NODE_MAJOR_VERSION == 24
+  // Node 24 truncates to microseconds before applying the Mach timebase.
+  return ticks / 1000 * sampleTimebase.numer / sampleTimebase.denom + 1;
+#else
+  // V8 14 applies the timebase before truncating (Node 25 and 26).
+  return ticks * sampleTimebase.numer / (1000ULL * sampleTimebase.denom) + 1;
+#endif
+#else
   timespec now;
   if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
   return static_cast<int64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000 + 1;
+#endif
 }
 
 void HandleSignal(int signal, siginfo_t *info, void *signalContext) {
@@ -227,7 +273,7 @@ void HandleSignal(int signal, siginfo_t *info, void *signalContext) {
 
   if (!chainedSigprofHandler) return;
 
-  auto *current = sampledState;
+  auto *current = SampledState();
 
   if (!current || current->busy || current->runningProfilerCount == 0) {
     chainedSigprofHandler(signal, info, signalContext);
@@ -303,12 +349,12 @@ bool InstallHandler() {
   sigaddset(&replacement.sa_mask, SIGPROF);
   if (sigaction(SIGPROF, &replacement, nullptr) != 0) return false;
   handlerInstalled = true;
-  sampledState = &state;
+  SetSampledState(&state);
   return true;
 }
 
 void RestoreHandler() {
-  sampledState = nullptr;
+  SetSampledState(nullptr);
   if (!handlerInstalled) return;
   struct sigaction existing;
   if (sigaction(SIGPROF, nullptr, &existing) == 0 &&
@@ -374,11 +420,29 @@ void DrainStoppedSamplerSignal() {
   if (sigaction(SIGPROF, nullptr, &current) != 0 ||
       (current.sa_handler != SIG_DFL && current.sa_handler != SIG_IGN)) return;
   const int savedErrno = errno;
+#if defined(__APPLE__)
+  // Darwin clears pending ticks when the disposition becomes SIG_IGN. Avoid
+  // waiting for a tick that another signal disposition change could discard.
+  sigset_t pending;
+  if (current.sa_handler == SIG_DFL && sigpending(&pending) == 0 &&
+      sigismember(&pending, SIGPROF) == 1) {
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    struct sigaction displaced, installed;
+    if (sigaction(SIGPROF, &ignore, &displaced) == 0 &&
+        sigaction(SIGPROF, nullptr, &installed) == 0 &&
+        installed.sa_handler == SIG_IGN) {
+      sigaction(SIGPROF, &displaced, nullptr);
+    }
+  }
+#else
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, SIGPROF);
   timespec timeout{};
   while (sigtimedwait(&set, nullptr, &timeout) == -1 && errno == EINTR) {}
+#endif
   errno = savedErrno;
 }
 
@@ -677,6 +741,15 @@ bool Start(Profiler *profiler) {
     Nan::ThrowError("Signal sampler: configure AsyncLocalStorage before starting.");
     return false;
   }
+#if defined(__APPLE__)
+  // Initialize the conversion outside the handler before publishing it to V8.
+  if (!sampleTimebase.denom &&
+      (mach_timebase_info(&sampleTimebase) != KERN_SUCCESS ||
+       !sampleTimebase.denom)) {
+    Nan::ThrowError("Signal sampler: unable to initialize the Mach timebase.");
+    return false;
+  }
+#endif
   const int64_t started = HrTime();
 
   if (!profiler->v8Profiler) {
@@ -692,7 +765,7 @@ bool Start(Profiler *profiler) {
   profiler->activeFiltered = profiler->filtered;
   profiler->startTime = MonotonicMicros();
   if (profiler->startTime == 0) {
-    Nan::ThrowError("Signal sampler: unable to read CLOCK_MONOTONIC.");
+    Nan::ThrowError("Signal sampler: unable to read the V8 sample clock.");
     return false;
   }
   profiler->wallStartTime = MicroSecondsSinceEpoch() * 1000;
@@ -721,7 +794,7 @@ bool Start(Profiler *profiler) {
     auto *profile = StopV8Profiler(profiler, ApplicationSigprofAction());
     if (profile) profile->Delete();
     Nan::ThrowError(profiler->startupEndMicros == 0
-        ? "Signal sampler: unable to read CLOCK_MONOTONIC."
+        ? "Signal sampler: unable to read the V8 sample clock."
         : "Signal sampler: unable to chain V8's SIGPROF handler.");
     return false;
   }
@@ -957,7 +1030,7 @@ void Cleanup(void *) {
 }
 #else
 NAN_METHOD(Unsupported) {
-  Nan::ThrowError("Signal sampling supports little-endian Linux x64/ARM64 Node 24 / V8 13 and Node 25-26 / V8 14 with uncompressed pointers, no V8 sandbox, and no V8 map packing only.");
+  Nan::ThrowError("Signal sampling supports little-endian Linux or macOS x64/ARM64 Node 24 / V8 13 and Node 25-26 / V8 14 with uncompressed pointers, no V8 sandbox, and no V8 map packing only.");
 }
 #define RegisterContext Unsupported
 #define SetContextStorage Unsupported

@@ -45,7 +45,7 @@ const runtimeVariables: Record<string, unknown> = process.config.variables;
 const signalSupported =
   ((nodeMajor === 24 && v8Major === 13) ||
     ([25, 26].includes(nodeMajor) && v8Major === 14)) &&
-  process.platform === 'linux' &&
+  ['linux', 'darwin'].includes(process.platform) &&
   ['x64', 'arm64'].includes(process.arch) &&
   [
     'v8_enable_pointer_compression',
