@@ -23,6 +23,7 @@ import type {
   SignalSamplingExtension,
 } from '../../../src/profiling/types';
 import { calibrateIntegerWork } from '../integer_workload';
+import { waitForDroppedSamples } from '../signal_sampling_assertions';
 
 const extension: SignalSamplingExtension =
   require('../../../src/native_ext').signalSampling;
@@ -52,8 +53,7 @@ async function main() {
     collectionIntervalMs: 50,
   };
   const slow = extension.start(slowOptions);
-  // Run past the 50 ms window and its 250 ms allowance without collecting.
-  await delay(1_000);
+  await waitForDroppedSamples(extension, { slow });
   const full = extension.stop(slow);
   assert.ok(full);
   assert.ok(

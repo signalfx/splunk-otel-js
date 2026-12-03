@@ -15,8 +15,37 @@
  */
 
 import { strict as assert } from 'node:assert';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { SpanContext } from '@opentelemetry/api';
-import type { ProfilingStacktrace } from '../../src/profiling/types';
+import type {
+  ProfilingStacktrace,
+  SignalSamplingExtension,
+} from '../../src/profiling/types';
+
+export async function waitForDroppedSamples(
+  extension: SignalSamplingExtension,
+  handles: Record<string, number>,
+  timeoutMs = 3_000
+) {
+  const profilers = Object.entries(handles);
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    const drops = profilers.map(([name, handle]) => ({
+      name,
+      count: extension.getDroppedSamples(handle),
+    }));
+    if (drops.every(({ count }) => (count ?? 0) > 0)) return;
+    if (performance.now() >= deadline) {
+      const counts = drops
+        .map(({ name, count }) => `${name}: ${count}`)
+        .join(', ');
+      assert.fail(
+        `Timed out after ${timeoutMs} ms waiting for SIGPROF context buffer overflow (dropped samples by profiler: ${counts})`
+      );
+    }
+    await delay(10);
+  }
+}
 
 export function hasContextLabel(sample: ProfilingStacktrace) {
   return sample.traceId !== undefined || sample.spanId !== undefined;

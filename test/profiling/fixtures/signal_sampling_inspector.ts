@@ -16,7 +16,6 @@
 
 import { strict as assert } from 'node:assert';
 import { Session } from 'node:inspector/promises';
-import { setTimeout as delay } from 'node:timers/promises';
 import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import { SigprofProfilingContextManager } from '../../../src/profiling/SigprofProfilingContextManager';
 import type {
@@ -27,6 +26,7 @@ import { calibrateIntegerWork } from '../integer_workload';
 import {
   assertFunctionSamples,
   assertIds,
+  waitForDroppedSamples,
 } from '../signal_sampling_assertions';
 
 async function main() {
@@ -64,17 +64,11 @@ async function main() {
 
     // The inspector contributes 1 ms ticks to buffers sized for two 10 ms profilers.
     await inspector.post('Profiler.start');
-    const deadline = performance.now() + overflowTimeoutMs;
-    while (true) {
-      const continuousDrops = extension.getDroppedSamples(continuous);
-      const snapshotDrops = extension.getDroppedSamples(snapshot);
-      if (continuousDrops && snapshotDrops) break;
-      assert.ok(
-        performance.now() < deadline,
-        `Inspector sampling did not fill both context buffers (continuous drops: ${continuousDrops}, snapshot drops: ${snapshotDrops})`
-      );
-      await delay(10);
-    }
+    await waitForDroppedSamples(
+      extension,
+      { continuous, snapshot },
+      overflowTimeoutMs
+    );
     manager.with(context, function workAfterOverflow() {
       work();
     });
