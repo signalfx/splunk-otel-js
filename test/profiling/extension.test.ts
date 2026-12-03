@@ -22,7 +22,11 @@ import {
   HeapProfileNode,
   ProfilingExtension,
 } from '../../src/profiling/types';
-import { calibrateIntegerWork, spinForSampling } from './integer_workload';
+import {
+  calibrateIntegerWork,
+  runForCpuTime,
+  spinForSampling,
+} from './integer_workload';
 
 const extension: ProfilingExtension =
   require('../../src/native_ext').profiling!;
@@ -273,7 +277,7 @@ describe('profiling native extension', () => {
     extension.stop(handle);
   });
 
-  it('reuses deep stacks within each compatibility profile', (t) => {
+    it('reuses deep stacks within each compatibility profile', (t) => {
     const busyWork = calibrateIntegerWork(45);
     function deepCaller(depth: number): number {
       return depth === 0 ? busyWork() : 1 + deepCaller(depth - 1);
@@ -287,24 +291,36 @@ describe('profiling native extension', () => {
       extension.stop(handle);
     });
 
-    const [first, second] = Array.from({ length: 2 }, () => {
-      deepCaller(150);
-      const { stacktraces } = extension.collect(handle)!;
-      const samples = stacktraces.filter(
-        ({ stacktrace }) =>
-          stacktrace.length > 128 &&
-          stacktrace.some((frame) => frame[1] === deepCaller.name)
+    function collectDeepStacks(window: number) {
+      const deadline = performance.now() + 3_000;
+      let mostDeepSamples = 0;
+      do {
+        runForCpuTime(150, () => deepCaller(150));
+        const profile = extension.collect(handle);
+        assert.ok(profile);
+        const samples = profile.stacktraces.filter(
+          ({ stacktrace }) =>
+            stacktrace.length > 128 &&
+            stacktrace.some((frame) => frame[1] === deepCaller.name)
+        );
+        const timestamps = new Set(samples.map((s) => s.timestamp));
+        if (timestamps.size >= 2) {
+          const stacks = new Set(samples.map((s) => s.stacktrace));
+          assert.ok(
+            stacks.size < timestamps.size,
+            'Expected samples with different timestamps to share a stack'
+          );
+          return stacks;
+        }
+        mostDeepSamples = Math.max(mostDeepSamples, timestamps.size);
+      } while (performance.now() < deadline);
+      assert.fail(
+        `Expected two distinct timestamps for stacks over 128 frames in profile ${window}, got at most ${mostDeepSamples} in one collection`
       );
-      assert.ok(samples.length > 1, 'Expected repeated stacks over 128 frames');
-      const stacks = new Set(samples.map((s) => s.stacktrace));
-      const timestamps = new Set(samples.map((s) => s.timestamp));
-      assert.ok(
-        stacks.size < timestamps.size,
-        'Expected samples with different timestamps to share a stack'
-      );
-      return stacks;
-    });
+    }
 
+    const first = collectDeepStacks(1);
+    const second = collectDeepStacks(2);
     for (const stack of second) {
       assert.ok(!first.has(stack), 'Expected a separate cache per profile');
     }
