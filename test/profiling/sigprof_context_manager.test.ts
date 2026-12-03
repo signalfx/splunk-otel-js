@@ -50,6 +50,7 @@ function managerHarness(
   const extension: SignalSamplingExtension = {
     ...noopExtension(),
     isSupported: () => true,
+    getDroppedSamples: () => undefined,
     setContextStorage(value) {
       // Observe the ALS instance through the native extension's public
       // registration contract, without accessing manager internals.

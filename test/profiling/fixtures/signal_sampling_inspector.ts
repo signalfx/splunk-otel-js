@@ -45,9 +45,11 @@ async function main() {
   try {
     await inspector.post('Profiler.enable');
     await inspector.post('Profiler.setSamplingInterval', { interval: 1_000 });
+    const overflowTimeoutMs = 3_000;
     const options = {
       samplingIntervalMicroseconds: 10_000,
-      collectionIntervalMs: 800,
+      // Leave enough space that overflow within the timeout requires inspector ticks.
+      collectionIntervalMs: overflowTimeoutMs,
     };
     const continuous = extension.start({ ...options, name: 'continuous' });
     const snapshot = extension.start({
@@ -62,7 +64,17 @@ async function main() {
 
     // The inspector contributes 1 ms ticks to buffers sized for two 10 ms profilers.
     await inspector.post('Profiler.start');
-    await delay(500);
+    const deadline = performance.now() + overflowTimeoutMs;
+    while (true) {
+      const continuousDrops = extension.getDroppedSamples(continuous);
+      const snapshotDrops = extension.getDroppedSamples(snapshot);
+      if (continuousDrops && snapshotDrops) break;
+      assert.ok(
+        performance.now() < deadline,
+        `Inspector sampling did not fill both context buffers (continuous drops: ${continuousDrops}, snapshot drops: ${snapshotDrops})`
+      );
+      await delay(10);
+    }
     manager.with(context, function workAfterOverflow() {
       work();
     });

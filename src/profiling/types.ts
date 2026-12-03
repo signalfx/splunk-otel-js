@@ -124,6 +124,8 @@ export interface ContextSamplingExtension extends ProfilingExtension {
 export interface SignalSamplingExtension extends ProfilingExtension {
   /** Whether this build supports signal sampling on its Node/V8 runtime. */
   isSupported(): boolean;
+  /** Reads the current window's drop count, or undefined for an inactive handle. */
+  getDroppedSamples(handle: number): number | undefined;
   /** Registers the AsyncLocalStorage instance containing private sampling tokens. */
   setContextStorage(storage: object): void;
   /** Clears registration only if this storage is still the registered instance. */

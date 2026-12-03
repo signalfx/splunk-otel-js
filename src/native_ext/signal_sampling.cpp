@@ -825,6 +825,14 @@ NAN_METHOD(GetSamplingInterval) {
   }
 }
 
+NAN_METHOD(GetDroppedSamples) {
+  BlockSignal blocked;
+  const auto *profiler = FindHandle(info);
+  if (profiler && profiler->running) {
+    info.GetReturnValue().Set(static_cast<double>(profiler->dropped));
+  }
+}
+
 NAN_METHOD(StartProfiler) {
   Options options;
   if (!ReadOptions(info, &options)) return;
@@ -1037,6 +1045,7 @@ NAN_METHOD(Unsupported) {
 #define ClearContextStorage Unsupported
 #define GetOrCreateProfiler Unsupported
 #define GetSamplingInterval Unsupported
+#define GetDroppedSamples Unsupported
 #define StartProfiler Unsupported
 #define StartCpuProfiler Unsupported
 #define Collect Unsupported
@@ -1074,6 +1083,7 @@ void Initialize(v8::Local<v8::Object> target) {
   Method(sampler, "registerContext", RegisterContext);
   Method(sampler, "getOrCreateCpuProfiler", GetOrCreateProfiler);
   Method(sampler, "getSamplingIntervalMicroseconds", GetSamplingInterval);
+  Method(sampler, "getDroppedSamples", GetDroppedSamples);
   Method(sampler, "startCpuProfiler", StartCpuProfiler);
   Method(sampler, "start", StartProfiler);
   Method(sampler, "collect", Collect);
