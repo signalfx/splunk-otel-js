@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { SpanKind } from '@opentelemetry/api';
+import { SpanKind, type Attributes, type Context } from '@opentelemetry/api';
 import { Sampler } from '@opentelemetry/sdk-trace';
 import {
   createComposableAlwaysOffSampler,
@@ -25,7 +25,6 @@ import {
   type ComposableSampler,
 } from '@opentelemetry/sampler-composite';
 import { ATTR_URL_PATH } from '@opentelemetry/semantic-conventions';
-import { SamplingPredicate } from '@opentelemetry/sampler-composite/build/src/types';
 
 /**
  * Deprecated but some instrumentations still default to old semantic conventions
@@ -85,20 +84,17 @@ export function createRuleBasedSampler(arg: string | undefined): Sampler {
     }
   }
 
-  const matchesDrops: SamplingPredicate = (
-    _ctx,
-    _traceId,
-    _name,
-    spanKind,
-    attributes
+  const matchesDrops = (
+    _ctx: Context,
+    _name: string,
+    spanKind: SpanKind,
+    attributes: Attributes
   ) => {
     if (spanKind !== SpanKind.SERVER) {
       return false;
     }
 
-    const target =
-      (attributes[ATTR_URL_PATH] as string | undefined) ??
-      (attributes[ATTR_HTTP_TARGET] as string | undefined);
+    const target = attributes[ATTR_URL_PATH] ?? attributes[ATTR_HTTP_TARGET];
     if (typeof target !== 'string') {
       return false;
     }
