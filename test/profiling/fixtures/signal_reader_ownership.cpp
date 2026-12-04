@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "signal_context_reader.h"
-#include <node.h>
-#if defined(__APPLE__)
 #include <cstdlib>
-#include <pthread.h>
+#include <node.h>
 #include <signal.h>
+#if defined(__APPLE__)
+#include <pthread.h>
 #endif
 
 namespace {
@@ -67,6 +67,13 @@ void CheckOwnership(const v8::FunctionCallbackInfo<v8::Value> &args) {
   args.GetReturnValue().Set(v8::Array::New(isolate, results, 6));
 }
 
+void RaiseSigprof(const v8::FunctionCallbackInfo<v8::Value> &args) {
+  const uint32_t count = args[0].As<v8::Uint32>()->Value();
+  for (uint32_t i = 0; i < count; ++i) {
+    if (raise(SIGPROF) != 0) std::abort();
+  }
+}
+
 #if defined(__APPLE__)
 void SigprofDisposition(const v8::FunctionCallbackInfo<v8::Value> &args) {
   struct sigaction action;
@@ -102,6 +109,7 @@ void WithPendingSigprof(const v8::FunctionCallbackInfo<v8::Value> &args) {
 NODE_MODULE_INIT() {
   NODE_SET_METHOD(exports, "initializeReader", InitializeReader);
   NODE_SET_METHOD(exports, "checkOwnership", CheckOwnership);
+  NODE_SET_METHOD(exports, "raiseSigprof", RaiseSigprof);
 #if defined(__APPLE__)
   NODE_SET_METHOD(exports, "sigprofDisposition", SigprofDisposition);
   NODE_SET_METHOD(exports, "withPendingSigprof", WithPendingSigprof);

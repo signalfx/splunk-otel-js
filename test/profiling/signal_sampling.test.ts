@@ -791,8 +791,10 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     runFixture('signal_sampling_capacity.ts');
   });
 
-  it('keeps continuous stacks when inspector sampling exhausts the context buffer', () => {
-    runFixture('signal_sampling_inspector.ts');
+  it('keeps continuous stacks after the context buffer fills with the inspector active', (t) => {
+    const addon = buildSignalTestAddon(t);
+    if (!addon) return;
+    runFixture('signal_sampling_inspector.ts', [], [addon]);
   });
 
   it('collects and stops concurrent profilers with different intervals independently', (t) => {
