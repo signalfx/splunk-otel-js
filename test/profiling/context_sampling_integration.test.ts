@@ -29,6 +29,7 @@ import { start, stop } from '../../src';
 import { loadExtension } from '../../src/profiling';
 import { V8InterruptProfilingContextManager } from '../../src/profiling/V8InterruptProfilingContextManager';
 import type {
+  ContextSamplingExtension,
   CpuProfile,
   ProfilingExporter,
   ProfilingStacktrace,
@@ -52,20 +53,17 @@ function snapshotParent(traceId: string, volume: 'highest' | 'off') {
   );
 }
 
-function selectedAfterAwait() {
-  spinForSampling(75);
-}
-
-function selectedTimerCallback() {
-  spinForSampling(75);
-}
-
-function unselectedAfterAwait() {
-  spinForSampling(75);
-}
-
-function unselectedTimerCallback() {
-  spinForSampling(75);
+function runInTimer(work: () => void) {
+  return new Promise<void>((resolve, reject) => {
+    setTimeout(() => {
+      try {
+        work();
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+    }, 0);
+  });
 }
 
 function assertCorrelatedSamples(
@@ -90,7 +88,8 @@ it(
   { skip: Number(process.versions.node.split('.')[0]) < 24 },
   async (t) => {
     // Resolve any runtime-specific prebuild before cleaning SDK configuration.
-    const nativeExtension = require('../../src/native_ext').contextSampling;
+    const nativeExtension: ContextSamplingExtension =
+      require('../../src/native_ext').contextSampling;
     const previousEnvironment = { ...process.env };
     cleanEnvironment();
     process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER = 'v8_interrupt';
@@ -114,6 +113,7 @@ it(
       async sendHeapProfile() {},
     };
 
+    const startProfiler = t.mock.method(nativeExtension, 'start');
     start({
       serviceName: 'context-sampling-integration',
       tracing: {
@@ -122,7 +122,7 @@ it(
       },
       profiling: {
         callstackInterval: 1,
-        collectionDuration: 10_000,
+        collectionDuration: 30_000,
         exporterFactory: () => [exporter],
       },
       metrics: false,
@@ -139,6 +139,28 @@ it(
     assert.ok(snapshots);
     assert.strictEqual(loadExtension(), nativeExtension);
     assert.strictEqual(snapshots.extension, nativeExtension);
+    assert.equal(startProfiler.mock.callCount(), 1);
+    const continuous = startProfiler.mock.calls[0].result;
+    assert.ok(typeof continuous === 'number');
+
+    function spinUntilSampled(...handles: number[]) {
+      const first = handles.map((handle) =>
+        nativeExtension.getSampleCount(handle)
+      );
+      const deadline = performance.now() + 3_000;
+      do {
+        spinForSampling(25);
+        const counts = handles.map((handle) =>
+          nativeExtension.getSampleCount(handle)
+        );
+        if (
+          counts.every((count, index) => (count ?? 0) > (first[index] ?? 0))
+        ) {
+          return;
+        }
+      } while (performance.now() < deadline);
+      assert.fail(`No new samples for profiler handles ${handles.join(', ')}`);
+    }
 
     // Both exporters are initialized on the next event-loop turn.
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -165,12 +187,11 @@ it(
         try {
           await Promise.resolve();
           assert.strictEqual(trace.getSpan(context.active()), selected);
-          selectedAfterAwait();
-          await new Promise<void>((resolve) => {
-            setTimeout(() => {
-              selectedTimerCallback();
-              resolve();
-            }, 0);
+          (function selectedAfterAwait() {
+            spinUntilSampled(continuous, snapshots.profilerHandle);
+          })();
+          await runInTimer(function selectedTimerCallback() {
+            spinUntilSampled(continuous, snapshots.profilerHandle);
           });
         } finally {
           selected.end();
@@ -180,12 +201,11 @@ it(
         try {
           await Promise.resolve();
           assert.strictEqual(trace.getSpan(context.active()), unselected);
-          unselectedAfterAwait();
-          await new Promise<void>((resolve) => {
-            setTimeout(() => {
-              unselectedTimerCallback();
-              resolve();
-            }, 0);
+          (function unselectedAfterAwait() {
+            spinUntilSampled(continuous);
+          })();
+          await runInTimer(function unselectedTimerCallback() {
+            spinUntilSampled(continuous);
           });
         } finally {
           unselected.end();

@@ -117,6 +117,8 @@ export interface ProfilingExtension {
 }
 
 export interface ContextSamplingExtension extends ProfilingExtension {
+  /** Number of samples in the current window, or undefined for an inactive handle. */
+  getSampleCount(handle: number): number | undefined;
   /** Registers the AsyncLocalStorage instance containing private sampling tokens. */
   setContextStorage(storage: object): void;
 }

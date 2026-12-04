@@ -653,6 +653,13 @@ NAN_METHOD(GetSamplingInterval) {
   }
 }
 
+NAN_METHOD(GetSampleCount) {
+  const auto *profiler = FindHandle(info);
+  if (profiler && profiler->running) {
+    info.GetReturnValue().Set(static_cast<double>(profiler->sampleCount));
+  }
+}
+
 NAN_METHOD(StartProfiler) {
   Options options;
   if (!ReadOptions(info, &options)) {
@@ -820,6 +827,7 @@ void Initialize(v8::Local<v8::Object> target) {
   Method(sampler, "setContextStorage", SetContextStorage);
   Method(sampler, "getOrCreateCpuProfiler", GetOrCreateProfiler);
   Method(sampler, "getSamplingIntervalMicroseconds", GetSamplingInterval);
+  Method(sampler, "getSampleCount", GetSampleCount);
   Method(sampler, "startCpuProfiler", StartCpuProfiler);
   Method(sampler, "start", StartProfiler);
   Method(sampler, "collect", Collect);
