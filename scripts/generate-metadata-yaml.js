@@ -301,8 +301,11 @@ function isSpace(s) {
 }
 
 async function readMeVersions(instrumentationName) {
-  const path = require.resolve(instrumentationName);
-  const readmePath = join(path, '../../../README.md');
+  const packageJsonPath = await findPackageJson(instrumentationName);
+  if (packageJsonPath === undefined) {
+    throw new Error(`Package root not found for ${instrumentationName}`);
+  }
+  const readmePath = join(dirname(packageJsonPath), 'README.md');
 
   const readMe = (
     await readFile(readmePath, { encoding: 'utf8' })
