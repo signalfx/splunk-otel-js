@@ -85,7 +85,9 @@ it(
     delete process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER;
     process.env.SPLUNK_SNAPSHOT_PROFILER_ENABLED = 'true';
     process.env.SPLUNK_SNAPSHOT_SAMPLING_INTERVAL = '1';
-    process.env.SPLUNK_CPU_PROFILER_COLLECTION_INTERVAL = '20';
+    const collectionIntervalMs = 20;
+    process.env.SPLUNK_CPU_PROFILER_COLLECTION_INTERVAL =
+      String(collectionIntervalMs);
     t.after(async () => {
       await stop();
       for (const key of Object.keys(process.env)) {
@@ -97,6 +99,10 @@ it(
     const continuousProfiles: CpuProfile[] = [];
     const snapshotProfiles: CpuProfile[] = [];
     const startContinuous = t.mock.method(nativeExtension, 'start');
+    const configureSnapshot = t.mock.method(
+      nativeExtension,
+      'getOrCreateCpuProfiler'
+    );
     start({
       serviceName: 'signal-sampling-integration',
       tracing: {
@@ -105,7 +111,6 @@ it(
       },
       profiling: {
         callstackInterval: 1,
-        collectionDuration: 20,
         exporterFactory: () => [
           {
             async send(profile) {
@@ -126,7 +131,11 @@ it(
     assert.strictEqual(loadExtension(), nativeExtension);
     assert.equal(
       startContinuous.mock.calls[0].arguments[0].collectionIntervalMs,
-      20
+      collectionIntervalMs
+    );
+    assert.equal(
+      configureSnapshot.mock.calls[0].arguments[0].collectionIntervalMs,
+      collectionIntervalMs
     );
     const snapshots = snapshotProfiler();
     assert.ok(snapshots);

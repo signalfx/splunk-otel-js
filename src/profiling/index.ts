@@ -545,7 +545,11 @@ export function _setDefaultOptions(
         DEFAULT_CALLSTACK_INTERVAL_MS
       ),
     collectionDuration: capCollectionIntervalMs(
-      options.collectionDuration || DEFAULT_COLLECTION_INTERVAL_MS
+      options.collectionDuration ||
+        getConfigNumber(
+          'SPLUNK_CPU_PROFILER_COLLECTION_INTERVAL',
+          DEFAULT_COLLECTION_INTERVAL_MS
+        )
     ),
     resource,
     exporterFactory: options.exporterFactory ?? defaultExporterFactory,

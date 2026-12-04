@@ -326,7 +326,6 @@ it('caps continuous, heap, and snapshot collection at ten minutes', async (t) =>
   );
 
   startProfilers({
-    collectionDuration: maxMs + 1,
     memoryProfilingEnabled: true,
     exporterFactory: () => [],
   });

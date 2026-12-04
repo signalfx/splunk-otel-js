@@ -30,12 +30,19 @@
  * limitations under the License.
  */
 import { _setDefaultOptions } from '../../src/profiling';
+import {
+  loadConfiguration,
+  resetConfiguration,
+  setGlobalConfiguration,
+} from '../../src/configuration';
 import { parseOptionsAndConfigureInstrumentations } from '../../src/instrumentations';
 import { strict as assert } from 'assert';
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import { loadAndSetExampleConfig } from './utils';
 
 describe('profiling via config file', () => {
+  afterEach(resetConfiguration);
+
   it('sets up profiling options', () => {
     loadAndSetExampleConfig();
     const { profilingOptions } = parseOptionsAndConfigureInstrumentations();
@@ -49,5 +56,45 @@ describe('profiling via config file', () => {
 
     assert.deepStrictEqual(profilingOptions.memoryProfilingEnabled, true);
     assert.deepStrictEqual(profilingOptions.callstackInterval, 5);
+  });
+
+  it('resolves the collection duration from options, configuration, or the default', (t) => {
+    const key = 'SPLUNK_CPU_PROFILER_COLLECTION_INTERVAL';
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+
+    delete process.env[key];
+    assert.equal(_setDefaultOptions().collectionDuration, 30_000);
+
+    process.env[key] = '250';
+    assert.equal(_setDefaultOptions().collectionDuration, 250);
+    assert.equal(
+      _setDefaultOptions({ collectionDuration: 125 }).collectionDuration,
+      125
+    );
+
+    setGlobalConfiguration(
+      loadConfiguration(`
+file_format: '1.0'
+distribution:
+  splunk:
+    profiling:
+      always_on:
+        cpu_profiler:
+          collection_interval: 500
+`)
+    );
+    assert.equal(_setDefaultOptions().collectionDuration, 500);
+    assert.equal(
+      _setDefaultOptions({ collectionDuration: 125 }).collectionDuration,
+      125
+    );
+    assert.equal(
+      _setDefaultOptions({ collectionDuration: 600_001 }).collectionDuration,
+      600_000
+    );
   });
 });
