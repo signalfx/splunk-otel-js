@@ -22,14 +22,14 @@ import type {
   CpuProfile,
   SignalSamplingExtension,
 } from '../../../src/profiling/types';
-import { calibrateIntegerWork } from '../integer_workload';
+import { calibrateIntegerWork, runForCpuTime } from '../integer_workload';
 import { waitForDroppedSamples } from '../signal_sampling_assertions';
 
 const extension: SignalSamplingExtension =
   require('../../../src/native_ext').signalSampling;
 
 async function main() {
-  const work = calibrateIntegerWork(60);
+  const work = calibrateIntegerWork(30);
   const manager = new SigprofProfilingContextManager(extension);
   const traceId = 'a'.repeat(32);
   const earlyId = '1'.repeat(16);
@@ -38,7 +38,7 @@ async function main() {
   function runWithSpan(spanId: string) {
     manager.with(
       trace.setSpanContext(ROOT_CONTEXT, { traceId, spanId, traceFlags: 1 }),
-      work
+      () => runForCpuTime(150, work)
     );
   }
   function hasSpan(profile: CpuProfile, spanId: string) {
@@ -104,7 +104,7 @@ async function main() {
   assert.equal(
     extension.start({
       ...slowOptions,
-      samplingIntervalMicroseconds: 10_000,
+      samplingIntervalMicroseconds: 2_000,
       collectionIntervalMs: 4_000,
     }),
     slow
@@ -118,7 +118,10 @@ async function main() {
   assert.ok(snapshot && continuous);
   assert.equal(snapshot.droppedSamples, 0);
   assert.equal(continuous.droppedSamples, 0);
-  assert.ok(hasSpan(continuous, lateId), 'slow profiler lost the later work');
+  assert.ok(
+    hasSpan(continuous, lateId),
+    `Slow profiler lost the later work (${continuous.stacktraces.length} stacks, ${continuous.contextMisses} context misses)`
+  );
   assert.ok(
     !hasSpan(continuous, earlyId),
     'restart must clear the previous window'

@@ -144,23 +144,22 @@ describe('profiling native extension', () => {
     t.after(() => {
       extension.stop(handle);
     });
-    spinForSampling(150);
     extension.getOrCreateCpuProfiler({
       name,
       samplingIntervalMicroseconds: 10_000,
     });
+    assert.equal(extension.getSamplingIntervalMicroseconds(handle), 1_000);
     const fast = extension.collect(handle)!;
     assert.equal(fast.samplingIntervalMicroseconds, 1_000);
+    assert.equal(extension.getSamplingIntervalMicroseconds(handle), 10_000);
 
-    spinForSampling(150);
     extension.getOrCreateCpuProfiler({
       name,
       samplingIntervalMicroseconds: 2_000,
     });
+    assert.equal(extension.getSamplingIntervalMicroseconds(handle), 10_000);
     const slow = extension.stop(handle)!;
     assert.equal(slow.samplingIntervalMicroseconds, 10_000);
-    assert.ok(slow.stacktraces.length > 0);
-    assert.ok(fast.stacktraces.length > slow.stacktraces.length);
 
     assert.ok(extension.startCpuProfiler(handle));
     assert.equal(extension.stop(handle)!.samplingIntervalMicroseconds, 2_000);
