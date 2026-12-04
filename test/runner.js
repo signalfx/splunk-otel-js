@@ -42,15 +42,11 @@ if (process.argv.length > 2) {
     }
   }
 
-  testFiles = testFiles.filter((path) => {
-    for (const pattern of filePatterns) {
-      if (path.includes(pattern)) {
-        return true;
-      }
-    }
-
-    return false;
-  });
+  if (filePatterns.length > 0) {
+    testFiles = testFiles.filter((file) =>
+      filePatterns.some((pattern) => file.includes(pattern))
+    );
+  }
 }
 
 const args = [

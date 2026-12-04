@@ -306,7 +306,7 @@ jobs:
       - name: Build native extension
         run: npm run prebuild:current
       - name: Test
-        run: npm run test
+        run: npm run test -- --test-timeout=180000
         env:
           NEO4J_TEST_WITH_LOCAL: ${{ (matrix.os == 'ubuntu-24.04') && 'true' || 'false' }}
       - name: Report Coverage
@@ -375,7 +375,7 @@ jobs:
           command -v readelf
           node -e "const assert = require('node:assert/strict'); assert.equal(process.arch, 'arm64'); assert.equal(require('node-gyp-build')(process.cwd()).signalSampling.isSupported(), true);"
       - name: Test
-        run: npm run test
+        run: npm run test -- --test-timeout=180000
 
   workspaces-unit-tests:
     runs-on: ${{ matrix.os }}
