@@ -128,10 +128,9 @@ export function startTracing(options: TracingOptions): boolean {
   // OpenTelemetry would log an error diagnostic when attempting to overwrite a global.
   // Once profiling has set its context manager, we should not attempt to overwrite it.
   if (!isProfilingContextManagerSet()) {
-    const contextManager = new AsyncLocalStorageContextManager();
-    contextManager.enable();
-    context.setGlobalContextManager(contextManager);
-    tracingContextManagerEnabled = true;
+    tracingContextManagerEnabled = context.setGlobalContextManager(
+      new AsyncLocalStorageContextManager()
+    );
   }
 
   let spanProcessors = options.spanProcessorFactory(options);

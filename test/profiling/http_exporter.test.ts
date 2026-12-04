@@ -31,7 +31,6 @@ describe('profiling OTLP HTTP exporter', () => {
   it('appends the logs path to the endpoint', () => {
     const exporter = new OtlpHttpProfilingExporter({
       endpoint: 'http://localhost:4318',
-      callstackInterval: 1000,
       instrumentationSource: 'continuous',
       resource: emptyResource(),
     });
@@ -42,7 +41,6 @@ describe('profiling OTLP HTTP exporter', () => {
   it('does not append the logs path to the endpoint when one exists', () => {
     const exporter = new OtlpHttpProfilingExporter({
       endpoint: 'http://abc:4200/v1/logs',
-      callstackInterval: 1000,
       instrumentationSource: 'continuous',
       resource: emptyResource(),
     });
@@ -53,7 +51,6 @@ describe('profiling OTLP HTTP exporter', () => {
   it('attaches common attributes when exporting CPU profiles', async () => {
     const exporter = new OtlpHttpProfilingExporter({
       endpoint: 'http://foobar:8181',
-      callstackInterval: 1000,
       instrumentationSource: 'continuous',
       resource: resourceFromAttributes({ xyz: 'foo' }),
     });
@@ -87,7 +84,6 @@ describe('profiling OTLP HTTP exporter', () => {
   it('attaches common attributes when exporting heap profiles', async () => {
     const exporter = new OtlpHttpProfilingExporter({
       endpoint: 'http://foobar:8181',
-      callstackInterval: 1000,
       instrumentationSource: 'continuous',
       resource: resourceFromAttributes({ xyz: 'foo' }),
     });

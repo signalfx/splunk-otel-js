@@ -36,6 +36,7 @@
     "lib/**/*.d.ts",
     "doc",
     "LICENSE",
+    "NOTICE",
     "README.md"
   ],
   "main": "lib/index.js",
@@ -170,6 +171,6 @@
     "@opentelemetry/api": "^1.9.1"
   },
   "engines": {
-    "node": "^18.19.0 || >=20.6.0"
+    "node": ">=22.15.0"
   }
 }

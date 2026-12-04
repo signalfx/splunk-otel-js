@@ -6139,5 +6139,6 @@
       ]
     }
   ],
-  "startTimeNanos": "1657215461995460000"
+  "startTimeNanos": "1657215461995460000",
+  "samplingIntervalMicroseconds": 1000
 }

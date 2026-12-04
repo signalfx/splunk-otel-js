@@ -1,4 +1,4 @@
-FROM node:18 AS build-amd64
+FROM node:22.15.0 AS build-amd64
 WORKDIR /splunk-otel-js
 COPY . .
 RUN npm install
@@ -7,7 +7,7 @@ RUN npm run prebuild:os
 RUN npm pack && tar xf splunk-otel-$(npm view @splunk/otel version).tgz
 RUN npm prune --omit=dev && cp -r node_modules/ package
 
-FROM node:18 AS build-arm64
+FROM node:22.15.0 AS build-arm64
 
 WORKDIR /splunk-otel-js
 COPY . .
@@ -17,7 +17,7 @@ RUN npm run prebuild:os
 RUN npm pack && tar xf splunk-otel-$(npm view @splunk/otel version).tgz
 RUN npm prune --omit=dev && cp -r node_modules/ package
 
-FROM ppc64le/node:18 AS build-ppc64le
+FROM ppc64le/node:22.15.0 AS build-ppc64le
 WORKDIR /splunk-otel-js
 COPY . .
 RUN npm install

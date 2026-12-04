@@ -1,5 +1,7 @@
 #include "metrics.h"
 #include "profiling.h"
+#include "context_sampling.h"
+#include "signal_sampling.h"
 #include <nan.h>
 
 namespace {
@@ -7,6 +9,8 @@ namespace {
 NAN_MODULE_INIT(Init) {
   Splunk::Metrics::Initialize(target);
   Splunk::Profiling::Initialize(target);
+  Splunk::ContextSampling::Initialize(target);
+  Splunk::SignalSampling::Initialize(target);
 }
 
 } // namespace

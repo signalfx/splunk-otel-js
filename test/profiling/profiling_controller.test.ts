@@ -102,7 +102,11 @@ describe('ProfilingController', () => {
           memoryProfilingEnabled: options.memoryProfilingEnabled,
           stop,
         });
-        return { started: true, stop };
+        return {
+          started: true,
+          memoryStarted: options.memoryProfilingEnabled,
+          stop,
+        };
       }
     );
 
@@ -160,6 +164,32 @@ describe('ProfilingController', () => {
 
       assert.strictEqual(startCalls.length, 1);
       assert.strictEqual(startCalls[0].callstackInterval, 250);
+    });
+
+    it('restarts the CPU profiler only when the rounded or capped interval changes', async () => {
+      const controller = new ProfilingController({
+        ...BASE_OPTIONS,
+        callstackInterval: 1.001,
+      });
+      controller.startInitial(true);
+      for (const samplingInterval of [
+        1.0014,
+        0.0001,
+        0.001,
+        Infinity,
+        3_000_000,
+      ]) {
+        await controller.applyRemoteConfiguration(
+          remoteConfig({ cpu: true, samplingInterval })
+        );
+      }
+      assert.deepEqual(
+        startCalls.map((call) => call.callstackInterval),
+        [1.001, 0.001, 2_147_483.647]
+      );
+      assert.equal(startCalls[0].stop.mock.callCount(), 1);
+      assert.equal(startCalls[1].stop.mock.callCount(), 1);
+      assert.equal(startCalls[2].stop.mock.callCount(), 0);
     });
 
     it('falls back to the base interval when none is supplied', async () => {
@@ -251,6 +281,7 @@ describe('ProfilingController', () => {
       // produces no profiles (parity with the callgraphs path).
       mock.method(profilingIndex, 'startProfiling', () => ({
         started: false,
+        memoryStarted: false,
         stop: mock.fn(async () => {}),
       }));
 
@@ -259,8 +290,43 @@ describe('ProfilingController', () => {
 
       await assert.rejects(
         () => controller.applyRemoteConfiguration(remoteConfig({ cpu: true })),
-        /profiling extension is unavailable/
+        /CPU profiling could not be started/
       );
+    });
+
+    it('retries the same config after deferred exporter initialization stops the profiler', async () => {
+      const first = {
+        started: true,
+        memoryStarted: false,
+        stop: mock.fn(async () => {}),
+      };
+      const start = mock.method(profilingIndex, 'startProfiling', () => first);
+      const controller = new ProfilingController(BASE_OPTIONS);
+      controller.startInitial(true);
+      first.started = false;
+      start.mock.mockImplementation(() => ({ ...first, started: true }));
+      await controller.applyRemoteConfiguration(remoteConfig({ cpu: true }));
+      assert.equal(start.mock.callCount(), 2);
+      assert.equal(first.stop.mock.callCount(), 0);
+    });
+
+    it('reports a failed memory enable while the CPU profiler stays active', async () => {
+      const stop = mock.fn(async () => {});
+      mock.method(profilingIndex, 'startProfiling', () => ({
+        started: true,
+        memoryStarted: false,
+        stop,
+      }));
+      const controller = new ProfilingController(BASE_OPTIONS);
+      await assert.rejects(
+        controller.applyRemoteConfiguration(
+          remoteConfig({ cpu: true, memory: true })
+        ),
+        /memory profiling could not be started/
+      );
+      assert.equal(stop.mock.callCount(), 0);
+      await controller.stopAll();
+      assert.equal(stop.mock.callCount(), 1);
     });
 
     it('rejects memory profiling without the cpu profiler', async () => {
@@ -351,12 +417,27 @@ describe('ProfilingController', () => {
       controller.startInitial(false);
 
       await controller.applyRemoteConfiguration(
-        remoteConfig({ callgraphs: true, callgraphsInterval: 5 })
+        remoteConfig({ callgraphs: true, callgraphsInterval: 1.0014 })
       );
 
       assert.deepStrictEqual(activeCalls, [
-        { active: true, samplingIntervalMs: 5 },
+        { active: true, samplingIntervalMs: 1.001 },
       ]);
+    });
+
+    it('applies callgraphs settings with a capped snapshot interval', async () => {
+      const controller = new ProfilingController(BASE_OPTIONS);
+      await controller.applyRemoteConfiguration(
+        remoteConfig({
+          callgraphs: true,
+          callgraphsInterval: 0.0001,
+          callgraphsProbability: 0.5,
+        })
+      );
+      assert.deepStrictEqual(activeCalls, [
+        { active: true, samplingIntervalMs: 0.001 },
+      ]);
+      assert.deepStrictEqual(probabilityCalls, [0.5]);
     });
 
     it('reconfigures the sampling interval while callgraphs stays on', async () => {

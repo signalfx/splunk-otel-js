@@ -15,7 +15,7 @@
  */
 
 import { diag } from '@opentelemetry/api';
-import { startProfiling } from './index';
+import { startProfiling, toSamplingIntervalMicroseconds } from './index';
 import type { ProfilingOptions } from './types';
 import { recordEffectiveState } from '../opamp/effective-state';
 import {
@@ -29,9 +29,8 @@ import type { RemoteProfilingConfig } from '../opamp/types';
 // memory-profiler toggle are baked in at start, so changing either requires a
 // restart).
 interface RunningProfiler {
-  stop: () => Promise<void>;
+  profiler: ReturnType<typeof startProfiling>;
   samplingInterval: number;
-  memoryEnabled: boolean;
 }
 
 // Applies remote profiling configuration at runtime. Owns the runtime profiler
@@ -58,7 +57,11 @@ export class ProfilingController {
   private _callgraphsSelectionProbability: number | undefined;
 
   constructor(baseOptions: ProfilingOptions) {
-    this._baseOptions = baseOptions;
+    this._baseOptions = {
+      ...baseOptions,
+      callstackInterval:
+        toSamplingIntervalMicroseconds(baseOptions.callstackInterval) / 1_000,
+    };
   }
 
   // Starts the always-on profiler per the local/default configuration, before
@@ -131,6 +134,8 @@ export class ProfilingController {
     const enabled = config.cpuProfiler.enabled;
     const memoryEnabled = config.memoryProfiler.enabled;
 
+    // A deferred exporter factory can fail after startProfiling returns.
+    if (!this._running?.profiler.started) this._running = null;
     if (!enabled) {
       // Surface a memory-without-cpu request as a failure rather than silently
       // reporting APPLIED while doing nothing: the memory profiler can only run
@@ -147,19 +152,17 @@ export class ProfilingController {
       return;
     }
 
-    // A non-positive sampling interval is invalid; fall back to the configured
-    // base interval rather than passing 0/negative to the native profiler.
-    const requestedInterval = config.cpuProfiler.samplingInterval;
     const samplingInterval =
-      typeof requestedInterval === 'number' && requestedInterval > 0
-        ? requestedInterval
-        : this._baseOptions.callstackInterval;
+      toSamplingIntervalMicroseconds(
+        config.cpuProfiler.samplingInterval,
+        this._baseOptions.callstackInterval
+      ) / 1_000;
 
     const wasRunning = this._running !== null;
     if (this._running) {
       const unchanged =
         this._running.samplingInterval === samplingInterval &&
-        this._running.memoryEnabled === memoryEnabled;
+        this._running.profiler.memoryStarted === memoryEnabled;
       if (unchanged) {
         return;
       }
@@ -169,11 +172,14 @@ export class ProfilingController {
     }
 
     if (!this._startCpu(samplingInterval, memoryEnabled)) {
-      // cpu_profiler was requested but the native profiler did not start (the
-      // extension is unavailable). Surface it as a failure rather than a silent
-      // APPLIED that produces no profiles — mirroring the callgraphs path.
+      // OpAMP needs a failed acknowledgement when the requested profiler could not start.
       throw new Error(
-        'cpu_profiler requested but the profiling extension is unavailable'
+        'cpu_profiler requested but CPU profiling could not be started'
+      );
+    }
+    if (memoryEnabled && !this._running?.profiler.memoryStarted) {
+      throw new Error(
+        'memory_profiler requested but memory profiling could not be started'
       );
     }
 
@@ -184,9 +190,7 @@ export class ProfilingController {
     );
   }
 
-  // Starts the always-on profiler. Returns whether it actually started: false
-  // when the native extension is unavailable (startProfiling no-ops), so the
-  // caller can report the failure instead of recording a phantom running state.
+  // Retain the handle only after the native CPU profiler has started.
   private _startCpu(samplingInterval: number, memoryEnabled: boolean): boolean {
     const options: ProfilingOptions = {
       ...this._baseOptions,
@@ -196,11 +200,11 @@ export class ProfilingController {
 
     // startProfiling records the effective state (profilerEnabled,
     // callStackInterval, memoryProfilerEnabled) itself.
-    const { started, stop } = startProfiling(options);
-    if (!started) {
+    const profiler = startProfiling(options);
+    if (!profiler.started) {
       return false;
     }
-    this._running = { stop, samplingInterval, memoryEnabled };
+    this._running = { profiler, samplingInterval };
     return true;
   }
 
@@ -213,7 +217,7 @@ export class ProfilingController {
     this._running = null;
 
     try {
-      await running.stop();
+      await running.profiler.stop();
     } catch (err) {
       diag.warn('opamp: error stopping profiler on remote config', err);
     }
@@ -241,7 +245,7 @@ export class ProfilingController {
     const requestedInterval = config.callgraphs.samplingInterval;
     const samplingInterval =
       typeof requestedInterval === 'number' && requestedInterval > 0
-        ? requestedInterval
+        ? toSamplingIntervalMicroseconds(requestedInterval) / 1_000
         : undefined;
 
     const probabilityApplied =
