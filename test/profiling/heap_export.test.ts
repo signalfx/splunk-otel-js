@@ -23,6 +23,8 @@ test('profiler exports heap profiles', async (t) => {
   t.after(stop);
 
   start({
+    metrics: false,
+    tracing: false,
     profiling: {
       serviceName: 'my-service',
       collectionDuration: 100,
