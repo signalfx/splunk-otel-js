@@ -88,10 +88,6 @@ function assertSamples(
   assertFunctionSamples(profile.stacktraces, functionName, expected);
 }
 
-function epochNanoseconds() {
-  return BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
-}
-
 it(
   'matches the OrderedHashMap instance type reported by V8',
   { skip: !supported },
@@ -563,48 +559,37 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
   });
 
   it('captures correlated samples while synchronous native crypto is executing', () => {
-    const handle = start();
-    const windows: {
-      start: bigint;
-      end: bigint;
-      expected: SpanContext;
-    }[] = [];
-    for (const [context, expected] of [
-      [firstContext, firstSpan],
-      [secondContext, secondSpan],
-    ] as const) {
-      manager.with(context, function nativeCryptoWork() {
-        const start = epochNanoseconds();
-        const result = pbkdf2Sync('password', 'salt', 800_000, 32, 'sha256');
-        const end = epochNanoseconds();
-        assert.equal(result.length, 32);
-        windows.push({ start, end, expected });
-      });
+    function deriveKey() {
+      return pbkdf2Sync('password', 'salt', 800_000, 32, 'sha256');
     }
-    const profile = extension.stop(handle)!;
-    for (const window of windows) {
-      // A deferred callback after pbkdf2Sync returns cannot satisfy this
-      // interior window. The margins also exclude setup and return conversion.
-      const margin = BigInt(5_000_000);
-      const samples = profile.stacktraces.filter((sample) => {
-        const timestamp = BigInt(sample.timestamp);
-        return (
-          hasContextLabel(sample) &&
-          timestamp > window.start + margin &&
-          timestamp < window.end - margin
-        );
-      });
-      assert.ok(
-        samples.length >= 3,
-        'Expected samples inside native execution'
-      );
-      assert.ok(
-        samples.some(({ stacktrace }) =>
-          stacktrace.some((frame) => frame[1] === 'pbkdf2Sync')
-        ),
-        'Expected the synchronous crypto call in a sampled stack'
-      );
-      for (const sample of samples) assertIds(sample, window.expected);
+    function firstNativeCryptoWork() {
+      return deriveKey();
+    }
+    function secondNativeCryptoWork() {
+      return deriveKey();
+    }
+
+    const handle = start();
+    const cases = [
+      [firstContext, firstSpan, firstNativeCryptoWork],
+      [secondContext, secondSpan, secondNativeCryptoWork],
+    ] as const;
+    for (const [context, , work] of cases) {
+      assert.equal(manager.with(context, work).length, 32);
+    }
+
+    const { stacktraces } = extension.stop(handle)!;
+    // pbkdf2Sync calls its native job's run method between setup and conversion.
+    const nativeSamples = stacktraces.filter(({ stacktrace }) =>
+      stacktrace.some(
+        ([file, name], index) =>
+          file === 'node:internal/crypto/pbkdf2' &&
+          name === 'pbkdf2Sync' &&
+          stacktrace[index - 1]?.[1] === 'run'
+      )
+    );
+    for (const [, expected, work] of cases) {
+      assertFunctionSamples(nativeSamples, work.name, expected);
     }
   });
 
