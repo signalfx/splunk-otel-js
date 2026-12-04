@@ -14,30 +14,58 @@
  * limitations under the License.
  */
 
-import { startLogging, _setDefaultOptions } from '../src/logging';
-import * as logsAPI from '@opentelemetry/api-logs';
+import { logs } from '@opentelemetry/api';
 import {
+  InMemoryLogRecordExporter,
   LoggerProvider,
   SimpleLogRecordProcessor,
   ConsoleLogRecordExporter,
 } from '@opentelemetry/sdk-logs';
-import { parseOptionsAndConfigureInstrumentations } from '../src/instrumentations';
 import { strict as assert } from 'assert';
 import { describe, it } from 'node:test';
+import { start, stop } from '../src';
+import { _setDefaultOptions } from '../src/logging';
+import { cleanEnvironment, TestLogStream } from './utils';
 
 describe('logging', () => {
   describe('startLogging', () => {
-    it('sets logprovider', () => {
-      const { loggingOptions } = parseOptionsAndConfigureInstrumentations();
-      startLogging(loggingOptions);
-      const provider = logsAPI.logs.getLoggerProvider();
+    it('exports stable API and instrumented Bunyan logs', async (t) => {
+      cleanEnvironment();
+      process.env.SPLUNK_AUTOMATIC_LOG_COLLECTION = 'true';
+      const exporter = new InMemoryLogRecordExporter();
+      const logger = logs.getLogger('test');
+
+      t.after(stop);
+      start({
+        serviceName: 'test',
+        logging: {
+          logRecordProcessorFactory: () =>
+            new SimpleLogRecordProcessor({ exporter }),
+        },
+      });
+      const provider = logs.getLoggerProvider();
       assert(provider instanceof LoggerProvider);
+
+      logger.emit({ body: 'stable API log' });
+      const bunyanLogger = require('bunyan').createLogger({
+        name: 'test',
+        stream: new TestLogStream().stream,
+      });
+      bunyanLogger.info('Bunyan log');
+      await provider.forceFlush();
+
+      assert.deepStrictEqual(
+        exporter.getFinishedLogRecords().map((record) => record.body),
+        ['stable API log', 'Bunyan log']
+      );
     });
 
     it('allows overriding log processors', () => {
       const options = _setDefaultOptions({
         logRecordProcessorFactory: () => {
-          return new SimpleLogRecordProcessor(new ConsoleLogRecordExporter());
+          return new SimpleLogRecordProcessor({
+            exporter: new ConsoleLogRecordExporter(),
+          });
         },
         serviceName: '',
       });

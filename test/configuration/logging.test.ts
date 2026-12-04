@@ -30,7 +30,7 @@
  * limitations under the License.
  */
 import { startLogging, _setDefaultOptions } from '../../src/logging';
-import * as logsAPI from '@opentelemetry/api-logs';
+import { logs } from '@opentelemetry/api';
 import {
   LoggerProvider,
   SimpleLogRecordProcessor,
@@ -45,15 +45,16 @@ import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
 
 describe('logger provider via config file', () => {
   describe('startLogging', () => {
-    it('sets up the logger provider', async () => {
+    it('sets up the logger provider', async (t) => {
       loadAndSetExampleConfig();
       const { loggingOptions } = parseOptionsAndConfigureInstrumentations();
 
-      startLogging(loggingOptions);
+      const logging = startLogging(loggingOptions);
+      t.after(logging.stop);
 
       assert.deepStrictEqual(loggingOptions.serviceName, 'test_service');
 
-      const provider = logsAPI.logs.getLoggerProvider();
+      const provider = logs.getLoggerProvider();
       assert(provider instanceof LoggerProvider);
 
       const internalState = provider['_sharedState'];
@@ -104,7 +105,9 @@ describe('logger provider via config file', () => {
     it('allows overriding log processors', () => {
       const options = _setDefaultOptions({
         logRecordProcessorFactory: () => {
-          return new SimpleLogRecordProcessor(new ConsoleLogRecordExporter());
+          return new SimpleLogRecordProcessor({
+            exporter: new ConsoleLogRecordExporter(),
+          });
         },
         serviceName: '',
       });

@@ -15,7 +15,7 @@
  */
 
 import * as util from 'util';
-import * as logsAPI from '@opentelemetry/api-logs';
+import { logs } from '@opentelemetry/api';
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
 import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base';
 import { Resource, resourceFromAttributes } from '@opentelemetry/resources';
@@ -74,10 +74,13 @@ export function startLogging(options: LoggingOptions) {
     },
   });
 
-  logsAPI.logs.setGlobalLoggerProvider(loggerProvider);
+  logs.setGlobalLoggerProvider(loggerProvider);
 
   return {
     stop: () => {
+      if (logs.getLoggerProvider() === loggerProvider) {
+        logs.disable();
+      }
       return loggerProvider.shutdown();
     },
   };

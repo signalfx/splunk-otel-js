@@ -17,7 +17,7 @@
 import { strict as assert } from 'assert';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
-import * as logsAPI from '@opentelemetry/api-logs';
+import { logs } from '@opentelemetry/api';
 import {
   InMemoryLogRecordExporter,
   LoggerProvider,
@@ -207,23 +207,9 @@ describe('start() with secureapp', () => {
 });
 
 describe('SecureAppInstrumentation log emission', () => {
-  let exporter: InMemoryLogRecordExporter;
-  let provider: LoggerProvider;
-
-  beforeEach(() => {
-    exporter = new InMemoryLogRecordExporter();
-    provider = new LoggerProvider({
-      processors: [new SimpleLogRecordProcessor({ exporter })],
-    });
-    logsAPI.logs.setGlobalLoggerProvider(provider);
-  });
-
-  afterEach(async () => {
-    await provider.shutdown();
-    logsAPI.logs.disable();
-  });
-
-  it('emits a log record with event.name on scan', async () => {
+  it('exports a log record with event.name on scan', async (t) => {
+    cleanEnvironment();
+    const exporter = new InMemoryLogRecordExporter();
     // So the test can near-synchronously call .scan() method
     let captured: SecureAppInstrumentation | undefined;
     class CapturingInstrumentation extends SecureAppInstrumentation {
@@ -233,12 +219,22 @@ describe('SecureAppInstrumentation log emission', () => {
       }
     }
 
-    const handle = startSecureapp({
-      instrumentation: CapturingInstrumentation as any,
+    t.after(stop);
+    start({
+      serviceName: 'test',
+      tracing: false,
+      secureapp: { instrumentation: CapturingInstrumentation },
+      logging: {
+        logRecordProcessorFactory: () =>
+          new SimpleLogRecordProcessor({ exporter }),
+      },
     });
+    assert.ok(captured);
     await (captured as any).scan();
+
+    const provider = logs.getLoggerProvider();
+    assert(provider instanceof LoggerProvider);
     await provider.forceFlush();
-    handle?.stop();
 
     const records = exporter.getFinishedLogRecords();
     assert.ok(records.length > 0, 'expected at least one log record');
