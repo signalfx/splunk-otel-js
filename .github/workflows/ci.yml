@@ -166,6 +166,8 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Build
         run: npm run compile
+      - name: Test SBOM packaging
+        run: npm run test:sbom
       - name: Pack
         id: pack
         run: |

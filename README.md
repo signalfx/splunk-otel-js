@@ -85,6 +85,11 @@ By default, the following instrumentations are active:
 
 You can find more instrumentation packages in the [OpenTelemetry Registry](https://opentelemetry.io/registry/?language=js).
 
+## Software bill of materials
+
+Published `@splunk/otel` packages include `splunk-otel.spdx.json`, also attached to GitHub releases.
+Generate it locally with `npm run sbom`.
+
 ## Troubleshooting
 
 For troubleshooting issues with the Splunk Distribution of OpenTelemetry JS, see [Troubleshoot Node.js instrumentation for Splunk Observability Cloud](https://quickdraw.splunk.com/redirect/?product=Observability&version=current&location=nodejs.application.tshoot) in the official documentation.
