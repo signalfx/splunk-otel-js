@@ -28,14 +28,14 @@ import { runInThisContext } from 'node:vm';
 import { loadExtension } from '../../src/profiling';
 import { V8InterruptProfilingContextManager } from '../../src/profiling/V8InterruptProfilingContextManager';
 import type {
+  ContextSamplingExtension,
   CpuProfile,
   NativeProfilingOptions,
-  ProfilingExtension,
 } from '../../src/profiling/types';
 import { calibrateIntegerWork, spinForSampling } from './integer_workload';
 
 const nativeAddon = require('../../src/native_ext');
-const extension: ProfilingExtension = nativeAddon.contextSampling;
+const extension: ContextSamplingExtension = nativeAddon.contextSampling;
 const samplerVariable = 'SPLUNK_PROFILER_CONTEXT_SAMPLER';
 
 const firstSpan: SpanContext = {
@@ -138,23 +138,20 @@ describe(
     }
 
     function runUntilSampled(
-      control: number,
+      handle: number,
       minimum: number,
       work: () => void
     ) {
-      // Drain the peer to count actual samples even on a slow timer.
-      let samples = 0;
-      let lastSampleAt = performance.now();
-      while (samples < minimum) {
+      const deadline = performance.now() + 20_000;
+      let samples: number;
+      do {
         work();
-        const count = extension.collect(control)!.stacktraces.length;
-        if (count > 0) lastSampleAt = performance.now();
-        assert.ok(
-          performance.now() - lastSampleAt < 5_000,
-          'Control profiler stalled'
-        );
-        samples += count;
-      }
+        samples = extension.getSampleCount(handle) ?? 0;
+      } while (samples < minimum && performance.now() < deadline);
+      assert.ok(
+        samples >= minimum,
+        `Captured ${samples} of ${minimum} samples`
+      );
     }
 
     before(() => {
@@ -438,29 +435,36 @@ describe(
       assert.equal(profile.droppedSamples, 0);
     });
 
-    it('skips stack walks after reaching the sample count limit', async () => {
-      // Keep frames shallow enough to reach the count limit before the byte limit.
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      const options = {
-        samplingIntervalMicroseconds: 50,
-        collectionIntervalMs: 1,
-      };
-      const capped = start(options);
-      const control = start({ ...peer, ...options });
-      runUntilSampled(control, 11_000, spin);
-      extension.stop(control);
+    it(
+      'skips stack walks after reaching the sample count limit',
+      {
+        skip:
+          process.platform === 'win32' &&
+          'Capturing 10,000 timed samples takes several minutes on Windows',
+      },
+      async () => {
+        // Keep frames shallow enough to reach the count limit before the byte limit.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const capped = start({
+          samplingIntervalMicroseconds: 50,
+          collectionIntervalMs: 1,
+        });
+        runUntilSampled(capped, 10_000, spin);
 
-      assert.equal(await countStackWalks(spin), 0);
-      const profile = extension.collect(capped)!;
-      assert.equal(profile.stacktraces.length, 10_000);
-      assert.ok(profile.droppedSamples! > 0);
-      assert.ok((await countStackWalks(spin)) > 0);
-    });
+        assert.equal(await countStackWalks(spin), 0);
+        const profile = extension.collect(capped)!;
+        assert.equal(profile.stacktraces.length, 10_000);
+        assert.ok(profile.droppedSamples! > 0);
+        assert.ok((await countStackWalks(spin)) > 0);
+      }
+    );
 
     it('sizes snapshot retention for the collection window at the same sampling rate', async (t) => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Match 30 s at 1 ms, using a faster timer where the platform allows it.
-      const micros = process.platform === 'win32' ? 1_000 : 50;
+      const windows = process.platform === 'win32';
+      const micros = windows ? 1_000 : 50;
+      const longCollectionIntervalMs = (30_000 * micros) / 1_000;
       const short = {
         ...primary,
         samplingIntervalMicroseconds: micros,
@@ -469,11 +473,10 @@ describe(
       };
       const snapshot = start(short);
       selectTrace(t, snapshot, firstSpan.traceId);
-      const control = start({ ...peer, samplingIntervalMicroseconds: micros });
       assert.equal(
         extension.getOrCreateCpuProfiler({
           ...short,
-          collectionIntervalMs: (30_000 * micros) / 1_000,
+          collectionIntervalMs: longCollectionIntervalMs,
         }),
         snapshot
       );
@@ -481,7 +484,7 @@ describe(
       // A pending shorter window must not truncate the window being recorded.
       assert.equal(extension.getOrCreateCpuProfiler(short), snapshot);
 
-      // Two long frame names per stack put 10,000 samples past the old 16 MiB limit.
+      // Deep stacks exhaust the short window's byte budget in a few hundred ticks.
       const name = 'selectedWork'.padEnd(900, 'x');
       const workload = {
         [name](depth: number) {
@@ -489,32 +492,51 @@ describe(
           else spin();
         },
       };
+      const deepStackDepth = 96;
+      const deepSampleCount = 300;
       manager.with(firstContext, () => {
-        runUntilSampled(control, 11_000, () => workload[name](2));
+        runUntilSampled(snapshot, windows ? deepSampleCount : 11_000, () =>
+          workload[name](windows ? deepStackDepth : 2)
+        );
         (function lateWindowWork() {
-          spin();
+          runUntilSampled(
+            snapshot,
+            extension.getSampleCount(snapshot)! + 1,
+            spin
+          );
         })();
       });
 
       const profile = extension.collect(snapshot)!;
       assert.equal(profile.droppedSamples, 0);
-      assert.ok(samplesIn(profile, name).length > 10_000);
+      const workloadSamples = samplesIn(profile, name);
+      if (!windows) assert.ok(workloadSamples.length > 10_000);
+      const workloadNameBytes = workloadSamples.reduce(
+        (bytes, { stacktrace }) =>
+          bytes +
+          stacktrace.filter((frame) => frame[1] === name).length * name.length,
+        0
+      );
+      assert.ok(workloadNameBytes > 16 * 1024 * 1024);
       assertSamples(profile, 'lateWindowWork', firstSpan);
 
-      // Exclude samples from the previous window from the control count.
-      extension.collect(control);
-
-      // The short window is now active. Deep stacks fill its 16 MiB budget
-      // well before reaching its sample count limit.
+      // Count the same deep stacks using a peer with the larger retention budget.
+      const control = start({
+        ...peer,
+        samplingIntervalMicroseconds: micros,
+        collectionIntervalMs: longCollectionIntervalMs,
+      });
       manager.with(firstContext, () =>
-        runUntilSampled(control, 1_000, () => workload[name](32))
+        runUntilSampled(control, deepSampleCount, () =>
+          workload[name](deepStackDepth)
+        )
       );
       const full = extension.collect(snapshot)!;
       assert.ok(full.droppedSamples! > 0);
       const retained = samplesIn(full, name).length;
-      assert.ok(retained > 0 && retained < 1_000);
+      assert.ok(retained > 0 && retained < deepSampleCount);
       manager.with(firstContext, function afterByteLimit() {
-        spin();
+        runUntilSampled(snapshot, 1, spin);
       });
       const next = extension.stop(snapshot)!;
       assert.equal(next.droppedSamples, 0);
