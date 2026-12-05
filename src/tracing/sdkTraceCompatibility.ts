@@ -94,7 +94,6 @@ export function toTracerProviderOptions(
     {},
     {
       sampler: buildSamplerFromEnv(),
-      forceFlushTimeoutMillis: 30000,
       generalLimits: {
         attributeCountLimit:
           getNumberFromEnv('OTEL_ATTRIBUTE_COUNT_LIMIT') ?? 128,
