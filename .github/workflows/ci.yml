@@ -166,10 +166,16 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Build
         run: npm run compile
+      - name: Test SBOM packaging
+        run: npm run test:sbom
+      - name: Generate release SBOM
+        run: npm run sbom
       - name: Pack
         id: pack
         run: |
-          echo "::set-output name=package_file::$(npm pack)"
+          package_file="$(npm pack)"
+          test -f "$package_file"
+          printf 'package_file=%s\n' "$package_file" >> "$GITHUB_OUTPUT"
       - name: Upload package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
