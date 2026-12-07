@@ -47,25 +47,36 @@ const root = sbom.packages.find(
   (entry) => entry.name === pkg.name && entry.versionInfo === pkg.version
 );
 assert.ok(root, 'SBOM must describe the package being published');
-const packages = new Map(sbom.packages.map((entry) => [entry.SPDXID, entry]));
+const resolvedDependencies = new Set();
+for (const name of Object.keys({
+  ...pkg.dependencies,
+  ...pkg.optionalDependencies,
+  ...pkg.peerDependencies,
+})) {
+  const resolved = lock.packages[`node_modules/${name}`];
+  if (resolved) {
+    resolvedDependencies.add(`${resolved.name ?? name}@${resolved.version}`);
+  }
+}
 const directDependencies = new Set(
-  Object.keys({
-    ...pkg.dependencies,
-    ...pkg.optionalDependencies,
-    ...pkg.peerDependencies,
-  })
+  sbom.packages
+    .filter((entry) =>
+      resolvedDependencies.has(`${entry.name}@${entry.versionInfo}`)
+    )
+    .map((entry) => entry.SPDXID)
 );
 const dependencyTypes = new Set([
   'DEPENDENCY_OF',
   'OPTIONAL_DEPENDENCY_OF',
   'PREREQUISITE_FOR',
 ]);
-// npm also reports orphaned lockfile entries. Keep only the agent's runtime graph.
+// npm also attaches orphaned entries to the root. Start from the resolved
+// runtime dependencies so even orphaned versions of the same package stay out.
 const dependencies = sbom.relationships.filter(
   (entry) =>
     dependencyTypes.has(entry.relationshipType) &&
     (entry.relatedSpdxElement !== root.SPDXID ||
-      directDependencies.has(packages.get(entry.spdxElementId)?.name))
+      directDependencies.has(entry.spdxElementId))
 );
 const included = new Set([root.SPDXID]);
 for (const id of included) {

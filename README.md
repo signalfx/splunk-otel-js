@@ -88,7 +88,7 @@ You can find more instrumentation packages in the [OpenTelemetry Registry](https
 ## Software bill of materials
 
 Published `@splunk/otel` packages include `splunk-otel.spdx.json`, also attached to GitHub releases.
-Generate it locally with `npm run sbom`.
+To include it in a local tarball, run `npm run sbom` before `npm pack`.
 
 ## Troubleshooting
 

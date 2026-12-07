@@ -35,21 +35,24 @@ for (const version of [manifest.version, `${manifest.version}-snapshot.123`]) {
       readFileSync(join(root, 'package-lock.json'), 'utf8')
     );
     writeFileSync(join(work, 'package-lock.json'), JSON.stringify(lock));
-    const args = ['pack', '--offline', '--ignore-scripts=false'];
     const npm = process.env.npm_execpath;
-    execFileSync(npm ? process.execPath : 'npm', npm ? [npm, ...args] : args, {
-      cwd: work,
-      stdio: 'pipe',
-      env: { ...process.env, NODE_ENV: 'production' },
-    });
+    const runNpm = (...args) =>
+      execFileSync(
+        npm ? process.execPath : 'npm',
+        npm ? [npm, ...args] : args,
+        {
+          cwd: work,
+          encoding: 'utf8',
+          env: { ...process.env, NODE_ENV: 'production' },
+        }
+      );
+    runNpm('run', 'sbom');
+    const tarball = runNpm('pack', '--offline').trim();
+    assert.equal(tarball, `splunk-otel-${version}.tgz`);
     const packed = JSON.parse(
       execFileSync(
         'tar',
-        [
-          '-xOf',
-          join(work, `splunk-otel-${version}.tgz`),
-          'package/splunk-otel.spdx.json',
-        ],
+        ['-xOf', join(work, tarball), 'package/splunk-otel.spdx.json'],
         {
           encoding: 'utf8',
         }
@@ -60,6 +63,33 @@ for (const version of [manifest.version, `${manifest.version}-snapshot.123`]) {
     const names = new Set(packed.packages.map((entry) => entry.name));
     for (const name of Object.keys(manifest.dependencies))
       assert.ok(names.has(name), name);
+    const packages = new Map(
+      packed.packages.map((entry) => [entry.SPDXID, entry])
+    );
+    const [rootId] = packed.documentDescribes;
+    const directDependencies = new Set(
+      packed.relationships
+        .filter(
+          (entry) =>
+            entry.relatedSpdxElement === rootId &&
+            entry.spdxElementId !== packed.SPDXID
+        )
+        .map((entry) => {
+          const { name, versionInfo } = packages.get(entry.spdxElementId);
+          return `${name}@${versionInfo}`;
+        })
+    );
+    const expectedDependencies = new Set(
+      Object.keys({
+        ...manifest.dependencies,
+        ...manifest.optionalDependencies,
+        ...manifest.peerDependencies,
+      }).map((name) => {
+        const resolved = lock.packages[`node_modules/${name}`];
+        return `${resolved.name ?? name}@${resolved.version}`;
+      })
+    );
+    assert.deepEqual(directDependencies, expectedDependencies);
     for (const name of [
       '@splunk/jsonschema-to-typescript',
       '@splunk/otel-esbuild-plugin-node',
