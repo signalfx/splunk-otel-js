@@ -37,6 +37,7 @@ import {
   ATTR_SERVICE_NAME,
 } from '@opentelemetry/semantic-conventions/incubating';
 import {
+  BatchSpanProcessor,
   ConsoleSpanExporter,
   SimpleSpanProcessor,
   SpanExporter,
@@ -57,7 +58,10 @@ import {
 import * as utils from './utils';
 import { containerDetector } from '@opentelemetry/resource-detector-container';
 import { SplunkBatchSpanProcessor } from '../src/tracing/SplunkBatchSpanProcessor';
-import { NextJsSpanProcessor } from '../src/tracing/NextJsSpanProcessor';
+import {
+  resetConfiguration,
+  setGlobalConfiguration,
+} from '../src/configuration';
 
 const assertVersion = (versionAttr) => {
   assert.equal(typeof versionAttr, 'string');
@@ -319,6 +323,64 @@ describe('options', () => {
     });
   });
 
+  it('applies batching environment settings in the span processor factory', (t) => {
+    process.env.OTEL_BSP_MAX_QUEUE_SIZE = '42';
+    process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE = '21';
+    process.env.OTEL_BSP_SCHEDULE_DELAY = '6000';
+    process.env.OTEL_BSP_EXPORT_TIMEOUT = '10000';
+
+    const options = _setDefaultOptions({
+      spanExporterFactory: () => new InMemorySpanExporter(),
+    });
+    const [processor] = defaultSpanProcessorFactory(options);
+    const sdkProcessor = new BatchSpanProcessor({
+      exporter: new InMemorySpanExporter(),
+    });
+    t.after(async () => {
+      await Promise.all([processor.shutdown(), sdkProcessor.shutdown()]);
+    });
+
+    assert.ok(processor instanceof SplunkBatchSpanProcessor);
+    assert.equal(processor['_maxQueueSize'], 42);
+    assert.equal(processor['_maxExportBatchSize'], 21);
+    assert.equal(processor['_scheduledDelayMillis'], 6000);
+    assert.equal(processor['_exportTimeoutMillis'], 10000);
+    assert.equal(sdkProcessor['_maxQueueSize'], 2048);
+  });
+
+  it('uses SDK batch defaults for a programmatic exporter with YAML loaded', (t) => {
+    process.env.OTEL_BSP_MAX_QUEUE_SIZE = '42';
+    process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE = '21';
+    process.env.OTEL_BSP_SCHEDULE_DELAY = '6000';
+    process.env.OTEL_BSP_EXPORT_TIMEOUT = '10000';
+    setGlobalConfiguration({ file_format: '1.0-rc.2' });
+    t.after(resetConfiguration);
+
+    const exporter = new InMemorySpanExporter();
+    const options = _setDefaultOptions({
+      spanExporterFactory: () => exporter,
+    });
+    const [processor] = defaultSpanProcessorFactory(options);
+    t.after(() => processor?.shutdown());
+
+    assert.ok(processor instanceof SplunkBatchSpanProcessor);
+    assert.equal(processor['_exporter'], exporter);
+    assert.equal(processor['_maxQueueSize'], 2048);
+    assert.equal(processor['_maxExportBatchSize'], 512);
+    assert.equal(processor['_scheduledDelayMillis'], 5000);
+    assert.equal(processor['_exportTimeoutMillis'], 30000);
+  });
+
+  it('uses no default span exporters when YAML omits the tracer provider', (t) => {
+    process.env.OTEL_TRACES_EXPORTER = 'invalid-key';
+    setGlobalConfiguration({ file_format: '1.0-rc.2' });
+    t.after(resetConfiguration);
+
+    const options = _setDefaultOptions();
+
+    assert.deepEqual(defaultSpanProcessorFactory(options), []);
+  });
+
   describe('OTEL_TRACES_SAMPLER', () => {
     it('uses a standard sampler from the environment', () => {
       process.env.OTEL_TRACES_SAMPLER = 'always_off';
@@ -377,31 +439,6 @@ describe('options', () => {
     it('throws on invalid key', () => {
       process.env.OTEL_TRACES_EXPORTER = 'invalid-key';
       assert.throws(_setDefaultOptions, /OTEL_TRACES_EXPORTER/);
-    });
-  });
-
-  describe('SPLUNK_NEXTJS_FIX_ENABLED', () => {
-    beforeEach(utils.cleanEnvironment);
-
-    it('does not add a nextjs span processor by default', () => {
-      const options = _setDefaultOptions();
-      const processors = options.spanProcessorFactory(options);
-      assert.ok(Array.isArray(processors));
-
-      assert.deepStrictEqual(processors.length, 1);
-      assert.ok(processors[0] instanceof SplunkBatchSpanProcessor);
-    });
-
-    it('enables nextjs span processor', () => {
-      process.env.SPLUNK_NEXTJS_FIX_ENABLED = 'true';
-
-      const options = _setDefaultOptions();
-      const processors = options.spanProcessorFactory(options);
-      assert.ok(Array.isArray(processors));
-
-      assert.deepStrictEqual(processors.length, 2);
-      assert.ok(processors[0] instanceof NextJsSpanProcessor);
-      assert.ok(processors[1] instanceof SplunkBatchSpanProcessor);
     });
   });
 

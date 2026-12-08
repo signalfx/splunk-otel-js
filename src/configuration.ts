@@ -55,11 +55,6 @@ type ConfigSampler = ConfigSchemaSampler;
 export type SplunkConfiguration = {
   use_bundled_instrumentations?: boolean;
   package_name_filter?: string[];
-  general?: {
-    js?: {
-      nextjs_cardinality_reduction?: boolean;
-    } | null;
-  } | null;
   runtime_metrics?: {
     collection_interval?: number;
   } | null;
@@ -142,6 +137,10 @@ let rawGlobalConfiguration: string | undefined;
 
 export function setGlobalConfiguration(config: DistroConfiguration) {
   globalConfiguration = config;
+}
+
+export function hasDeclarativeConfig(): boolean {
+  return globalConfiguration !== undefined;
 }
 
 // Test-only: clears the loaded declarative configuration state so the next
@@ -305,11 +304,6 @@ function fetchConfigValue(key: EnvVarKey, config: DistroConfiguration) {
     }
     case 'SPLUNK_TRACING_ENABLED': {
       return config.tracer_provider !== undefined;
-    }
-    case 'SPLUNK_NEXTJS_FIX_ENABLED': {
-      return (
-        splunkConfig(config)?.general?.js?.nextjs_cardinality_reduction === true
-      );
     }
     case 'SPLUNK_OPAMP_ENABLED': {
       return splunkConfig(config)?.opamp !== undefined;

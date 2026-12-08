@@ -17,6 +17,7 @@ import * as util from 'util';
 import {
   AlwaysOffSampler,
   AlwaysOnSampler,
+  type BatchSpanProcessorOptions,
   ConsoleSpanExporter,
   ParentBasedSampler,
   type Sampler,
@@ -56,7 +57,6 @@ import {
 } from '@opentelemetry/core';
 import { SplunkBatchSpanProcessor } from './SplunkBatchSpanProcessor';
 import { Resource, resourceFromAttributes } from '@opentelemetry/resources';
-import { NextJsSpanProcessor } from './NextJsSpanProcessor';
 import type {
   SpanExporterFactory,
   StartTracingOptions,
@@ -71,6 +71,7 @@ import {
   getConfigNumber,
   getConfigTracerProvider,
   getNonEmptyConfigVar,
+  hasDeclarativeConfig,
 } from '../configuration';
 import type { SpanExporter as ConfigSpanExporter } from '../configuration/schema';
 import { toCompression } from '../configuration/convert';
@@ -299,17 +300,15 @@ function getExporterTypes(realm: string | undefined): ExporterType[] {
 export function defaultSpanExporterFactory(
   realm: string | undefined
 ): SpanExporterFactory {
-  const configTracerProvider = getConfigTracerProvider();
-
-  if (configTracerProvider === undefined) {
-    const exporterTypes = getExporterTypes(realm);
-    return (options) => {
-      const factories = exporterTypes.map((t) => SpanExporterMap[t]);
-      return factories.flatMap((factory) => factory(options));
-    };
+  if (hasDeclarativeConfig()) {
+    return () => [];
   }
 
-  return () => [];
+  const exporterTypes = getExporterTypes(realm);
+  return (options) => {
+    const factories = exporterTypes.map((t) => SpanExporterMap[t]);
+    return factories.flatMap((factory) => factory(options));
+  };
 }
 
 export function otlpSpanExporterFactory(options: TracingOptions): SpanExporter {
@@ -465,31 +464,27 @@ export function defaultSpanProcessorFactory(
   options: TracingOptions
 ): SpanProcessor[] {
   const configTracerProvider = getConfigTracerProvider();
-
-  const nextJsFixEnabled = getConfigBoolean('SPLUNK_NEXTJS_FIX_ENABLED', false);
-
   if (configTracerProvider === undefined) {
-    let exporters: SpanExporter | SpanExporter[] = [];
-
     const spanExporters = options.spanExporterFactory(options);
+    const exporters = Array.isArray(spanExporters)
+      ? spanExporters
+      : [spanExporters];
+    const useEnvironment = !hasDeclarativeConfig();
 
-    if (!Array.isArray(spanExporters)) {
-      exporters = [spanExporters];
-    } else {
-      exporters = spanExporters;
-    }
-
-    const processors: SpanProcessor[] = [];
-
-    if (nextJsFixEnabled) {
-      processors.push(new NextJsSpanProcessor());
-    }
-
-    for (const exporter of exporters) {
-      processors.push(new SplunkBatchSpanProcessor(exporter));
-    }
-
-    return processors;
+    return exporters.map((exporter) => {
+      const batchOptions: BatchSpanProcessorOptions = useEnvironment
+        ? {
+            exporter,
+            maxExportBatchSize: getNumberFromEnv(
+              'OTEL_BSP_MAX_EXPORT_BATCH_SIZE'
+            ),
+            maxQueueSize: getNumberFromEnv('OTEL_BSP_MAX_QUEUE_SIZE'),
+            scheduledDelayMillis: getNumberFromEnv('OTEL_BSP_SCHEDULE_DELAY'),
+            exportTimeoutMillis: getNumberFromEnv('OTEL_BSP_EXPORT_TIMEOUT'),
+          }
+        : { exporter };
+      return new SplunkBatchSpanProcessor(batchOptions);
+    });
   }
 
   const processors: SpanProcessor[] = [];
@@ -503,7 +498,8 @@ export function defaultSpanProcessorFactory(
 
       if (exporter !== undefined) {
         processors.push(
-          new SplunkBatchSpanProcessor(exporter, {
+          new SplunkBatchSpanProcessor({
+            exporter,
             maxExportBatchSize: batch.max_export_batch_size ?? undefined,
             scheduledDelayMillis: batch.schedule_delay ?? undefined,
             exportTimeoutMillis: batch.export_timeout ?? undefined,

@@ -106,7 +106,27 @@ describe('tracing via config file', () => {
     ]);
   });
 
-  it('sets up the tracing pipeline', async () => {
+  it('sets up the tracing pipeline without using batching environment variables', async (t) => {
+    const batchingEnvironment = {
+      OTEL_BSP_MAX_QUEUE_SIZE: '4096',
+      OTEL_BSP_MAX_EXPORT_BATCH_SIZE: '64',
+      OTEL_BSP_SCHEDULE_DELAY: '6000',
+      OTEL_BSP_EXPORT_TIMEOUT: '10000',
+    };
+    const previousEnvironment = Object.keys(batchingEnvironment).map(
+      (key) => [key, process.env[key]] as const
+    );
+    Object.assign(process.env, batchingEnvironment);
+    t.after(() => {
+      for (const [key, value] of previousEnvironment) {
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      }
+    });
+
     const { tracingOptions } = parseOptionsAndConfigureInstrumentations();
 
     startTracing(tracingOptions);
