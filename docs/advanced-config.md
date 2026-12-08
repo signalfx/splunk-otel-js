@@ -53,15 +53,15 @@ This distribution supports all the configuration options supported by the compon
 
 | Environment variable<br>``start()`` argument             | Default value           | Support | Notes
 | --------------------------------------------------------------- | ----------------------- | ------- | ---
-| `OTEL_ATTRIBUTE_COUNT_LIMIT`                                    |                         | Stable  | Maximum allowed span attribute count
-| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`                             | `12000`\*               | Stable  | Maximum allowed attribute value size
+| `OTEL_ATTRIBUTE_COUNT_LIMIT`                                    |                         | Stable  | Fallback for `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`.
+| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`                             | `12000`\*               | Stable  | Fallback for `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`.
 | `OTEL_EXPORTER_OTLP_ENDPOINT`<br>`endpoint`                     | `http://localhost:4318` | Stable  | The OTLP endpoint to export to.
 | `OTEL_LOG_LEVEL`                                                |                         | Stable  | Log level to use in diagnostics logging.
 | `OTEL_PROPAGATORS`<br>`tracing.propagators`                     | `tracecontext,baggage`  | Stable  | Comma-delimited list of propagators to use. Valid keys: `baggage`, `tracecontext`, `b3multi`, `b3`.
 | `OTEL_RESOURCE_ATTRIBUTES`                                      |                         | Stable  | Comma-separated list of resource attributes added to every reported span. <details><summary>Example</summary>`key1=val1,key2=val2`</details>
 | `OTEL_SERVICE_NAME`<br>`serviceName`                            | `unnamed-node-service`  | Stable  | The service name of this Node service.
-| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`                               | `128`                   | Stable  | Maximum allowed span attribute count
-| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`                        |                         | Stable  | Maximum allowed attribute value size. Empty value is treated as infinity
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`                               | `128`                   | Stable  | Maximum allowed span attribute count.
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`                        | `12000`\*               | Stable  | Maximum allowed span attribute value size.
 | `OTEL_SPAN_EVENT_COUNT_LIMIT`                                   | `128`                   | Stable  |
 | `OTEL_SPAN_LINK_COUNT_LIMIT`                                    | `1000`\*                | Stable  |
 | `OTEL_TRACES_EXPORTER`<br>`tracing.spanExporterFactory`         | `otlp`                  | Stable  | Chooses the trace exporters. Shortcut for setting `spanExporterFactory`. Comma-delimited list of exporters. Currently supported values: `otlp`, `console`, `none`.
@@ -73,6 +73,8 @@ This distribution supports all the configuration options supported by the compon
 | `SPLUNK_REDIS_INCLUDE_COMMAND_ARGS`                             | `false`                 | Stable  | Will include the full redis query in `db.query.text` span attribute when using `redis` instrumentation.
 
 \*: Overwritten default value
+
+Each field supplied in `tracing.tracerConfig.spanLimits` overrides the corresponding configured limit.
 
 #### Sampling configuration
 
@@ -336,11 +338,9 @@ resource:
       - service:
 ```
 
-### Migrating from signal-specific `start*` functions
+### Migrating from signal-specific start and stop functions (no longer available starting from 5.0)
 
-Older versions of `@splunk/otel` shipped with signal-specific start functions: `startMetrics`, `startProfiling`, and `startTracing`. Calling these functions is now deprecated and these functions will be removed in future versions.
-
-If your code still uses these, merge them into one start call:
+Replace calls to `startMetrics()`, `startProfiling()`, and `startTracing()` with a single `start()` call. Replace `stopTracing()` with `stop()`, which shuts down the signals started by `start()`.
 
 ```js
 const { start } = require('@splunk/otel');
@@ -353,10 +353,9 @@ start({
     // tracing-specific options here.
   },
   // profiling: true, // enable profiling signal
-  /*
-  metrics: { // enable metrics signal with specific configuration
+  // enable metrics signal with specific configuration
+  metrics: {
     // exportInterval,
   },
-  */
 });
 ```

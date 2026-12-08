@@ -35,14 +35,9 @@ describe('API', () => {
   describe('global', () => {
     const api = splunk;
 
-    it('should export signal-specific start', () => {
-      assertFunction(api, 'startTracing');
-      assertFunction(api, 'startProfiling');
-      assertFunction(api, 'startMetrics');
-    });
-
-    it('should export signal-specific stop', () => {
-      assertFunction(api, 'stopTracing');
+    it('exports the public start and stop functions', () => {
+      assertFunction(api, 'start');
+      assertFunction(api, 'stop');
     });
   });
 
