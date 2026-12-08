@@ -15,13 +15,16 @@
  */
 import * as util from 'util';
 import {
+  AlwaysOffSampler,
   AlwaysOnSampler,
   ConsoleSpanExporter,
+  ParentBasedSampler,
+  type Sampler,
   SimpleSpanProcessor,
   SpanExporter,
   SpanProcessor,
+  TraceIdRatioBasedSampler,
 } from '@opentelemetry/sdk-trace';
-import { buildSamplerFromEnv } from './sdkTraceCompatibility';
 import { createRuleBasedSampler } from './RuleBasedSampler';
 import { B3Propagator, B3InjectEncoding } from '@opentelemetry/propagator-b3';
 import { AWSXRayPropagator } from '@opentelemetry/propagator-aws-xray';
@@ -46,6 +49,7 @@ import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import { diag, TextMapPropagator } from '@opentelemetry/api';
 import {
   CompositePropagator,
+  getNumberFromEnv,
   W3CBaggagePropagator,
   W3CTraceContextPropagator,
 } from '@opentelemetry/core';
@@ -76,28 +80,58 @@ import {
   DEFAULT_SPAN_LINK_COUNT_LIMIT,
 } from '../defaults';
 
-function createSampler(userConfig: NodeTracerConfig) {
-  if (userConfig.sampler !== undefined) {
-    return userConfig.sampler;
+function resolveSampler(configuredSampler?: Sampler): Sampler {
+  if (configuredSampler !== undefined) {
+    return configuredSampler;
   }
 
-  const configSampler = configGetSampler();
+  const fileSampler = configGetSampler();
+  if (fileSampler !== undefined) {
+    return fileSampler;
+  }
 
-  if (configSampler === undefined) {
-    const envSampler = getNonEmptyEnvVar('OTEL_TRACES_SAMPLER');
-    if (envSampler === undefined) {
+  const sampler = getNonEmptyEnvVar('OTEL_TRACES_SAMPLER');
+  switch (sampler) {
+    case undefined:
+    case 'always_on':
       return new AlwaysOnSampler();
-    }
-    if (envSampler === 'rules') {
+    case 'rules':
       return createRuleBasedSampler(
         getNonEmptyEnvVar('OTEL_TRACES_SAMPLER_ARG')
       );
-    }
-
-    return buildSamplerFromEnv();
+    case 'always_off':
+      return new AlwaysOffSampler();
+    case 'parentbased_always_off':
+      return new ParentBasedSampler({ root: new AlwaysOffSampler() });
+    case 'parentbased_always_on':
+      return new ParentBasedSampler({ root: new AlwaysOnSampler() });
+    case 'traceidratio':
+      return new TraceIdRatioBasedSampler(getSamplerProbabilityFromEnv());
+    case 'parentbased_traceidratio':
+      return new ParentBasedSampler({
+        root: new TraceIdRatioBasedSampler(getSamplerProbabilityFromEnv()),
+      });
+    default:
+      diag.error(
+        `OTEL_TRACES_SAMPLER value "${sampler}" invalid, defaulting to "parentbased_always_on".`
+      );
+      return new ParentBasedSampler({ root: new AlwaysOnSampler() });
   }
+}
 
-  return configSampler;
+function getSamplerProbabilityFromEnv(): number {
+  const probability = getNumberFromEnv('OTEL_TRACES_SAMPLER_ARG');
+  if (probability === undefined) {
+    diag.error('OTEL_TRACES_SAMPLER_ARG is blank, defaulting to 1.');
+    return 1;
+  }
+  if (probability < 0 || probability > 1) {
+    diag.error(
+      `OTEL_TRACES_SAMPLER_ARG=${probability} was given, but it is out of range ([0..1]), defaulting to 1.`
+    );
+    return 1;
+  }
+  return probability;
 }
 
 export function _setDefaultOptions(
@@ -136,10 +170,8 @@ export function _setDefaultOptions(
 
   const extraTracerConfig = options.tracerConfig || {};
 
-  const sampler = createSampler(extraTracerConfig);
   const tracerConfig: NodeTracerConfig = {
     resource,
-    sampler,
     generalLimits: {
       attributeCountLimit: getConfigNumber(
         'OTEL_ATTRIBUTE_COUNT_LIMIT',
@@ -177,6 +209,7 @@ export function _setDefaultOptions(
       ),
     },
     ...extraTracerConfig,
+    sampler: resolveSampler(extraTracerConfig.sampler),
   };
 
   const databaseTraceContextPropagationEnabled =
