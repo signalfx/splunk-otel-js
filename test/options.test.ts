@@ -238,10 +238,6 @@ describe('options', () => {
         resource: resourceFromAttributes({ attr1: 'value1' }),
         sampler: new AlwaysOffSampler(),
         idGenerator: idGenerator,
-        generalLimits: {
-          attributeCountLimit: 128,
-          attributeValueLengthLimit: 12000,
-        },
         spanLimits: {
           attributeCountLimit: 128,
           attributeValueLengthLimit: 12000,
@@ -273,6 +269,54 @@ describe('options', () => {
       'v9001'
     );
     assert.strictEqual(options.tracerConfig.resource?.attributes['abc'], 42);
+  });
+
+  describe('span limits', () => {
+    it('uses the general attribute count limit when the span limit is unset', () => {
+      process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = '7';
+
+      const options = _setDefaultOptions();
+
+      assert.equal(options.tracerConfig.spanLimits?.attributeCountLimit, 7);
+    });
+
+    it('prefers span-specific attribute settings over general settings', () => {
+      process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = '7';
+      process.env.OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT = '4';
+      process.env.OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT = '9';
+      process.env.OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT = '6';
+
+      const { spanLimits } = _setDefaultOptions().tracerConfig;
+
+      assert.equal(spanLimits?.attributeCountLimit, 9);
+      assert.equal(spanLimits?.attributeValueLengthLimit, 6);
+    });
+
+    it('merges partial overrides with configured and built-in limits', () => {
+      process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = '7';
+      process.env.OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT = '4';
+      process.env.OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT = '17';
+      process.env.OTEL_LINK_ATTRIBUTE_COUNT_LIMIT = '23';
+
+      const { spanLimits } = _setDefaultOptions({
+        tracerConfig: {
+          spanLimits: {
+            attributeCountLimit: 0,
+            eventCountLimit: 7,
+            attributePerLinkCountLimit: undefined,
+          },
+        },
+      }).tracerConfig;
+
+      assert.deepEqual(spanLimits, {
+        attributeCountLimit: 0,
+        attributeValueLengthLimit: 4,
+        attributePerEventCountLimit: 17,
+        attributePerLinkCountLimit: 23,
+        eventCountLimit: 7,
+        linkCountLimit: 1000,
+      });
+    });
   });
 
   describe('OTEL_TRACES_SAMPLER', () => {

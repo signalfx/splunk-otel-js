@@ -30,12 +30,7 @@ import {
   registerInstrumentations,
 } from '@opentelemetry/instrumentation';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
-import type {
-  NodeTracerConfig,
-  StartTracingOptions,
-  TracingOptions,
-} from './types';
-import { toTracerProviderOptions } from './sdkTraceCompatibility';
+import type { StartTracingOptions, TracingOptions } from './types';
 import { isProfilingContextManagerSet } from '../profiling';
 import {
   isSnapshotProfilingActive,
@@ -143,12 +138,10 @@ export function startTracing(options: TracingOptions): boolean {
     spanProcessors.push(processor);
   }
 
-  const tracerConfig: NodeTracerConfig = {
+  const provider = new SdkTracerProvider({
     spanProcessors,
     ...options.tracerConfig,
-  };
-
-  const provider = new SdkTracerProvider(toTracerProviderOptions(tracerConfig));
+  });
 
   // instrumentations
   unregisterInstrumentations = registerInstrumentations({

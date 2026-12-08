@@ -14,62 +14,11 @@
  * limitations under the License.
  */
 
-import { getNumberFromEnv, merge } from '@opentelemetry/core';
+import { getNumberFromEnv } from '@opentelemetry/core';
 import type {
   BatchSpanProcessorOptions,
   SpanExporter,
-  TracerProviderOptions,
 } from '@opentelemetry/sdk-trace';
-import type { NodeTracerConfig } from './types';
-
-export function toTracerProviderOptions(
-  config: NodeTracerConfig
-): TracerProviderOptions {
-  const spanLimits = {
-    ...config.spanLimits,
-    attributeCountLimit:
-      config.spanLimits?.attributeCountLimit ??
-      config.generalLimits?.attributeCountLimit ??
-      getNumberFromEnv('OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT') ??
-      getNumberFromEnv('OTEL_ATTRIBUTE_COUNT_LIMIT') ??
-      128,
-    attributeValueLengthLimit:
-      config.spanLimits?.attributeValueLengthLimit ??
-      config.generalLimits?.attributeValueLengthLimit ??
-      getNumberFromEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT') ??
-      getNumberFromEnv('OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT') ??
-      Infinity,
-  };
-
-  const merged = merge(
-    {},
-    {
-      generalLimits: {
-        attributeCountLimit:
-          getNumberFromEnv('OTEL_ATTRIBUTE_COUNT_LIMIT') ?? 128,
-        attributeValueLengthLimit:
-          getNumberFromEnv('OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT') ?? Infinity,
-      },
-      spanLimits: {
-        attributeCountLimit:
-          getNumberFromEnv('OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT') ?? 128,
-        attributeValueLengthLimit:
-          getNumberFromEnv('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT') ??
-          Infinity,
-        linkCountLimit: getNumberFromEnv('OTEL_SPAN_LINK_COUNT_LIMIT') ?? 128,
-        eventCountLimit: getNumberFromEnv('OTEL_SPAN_EVENT_COUNT_LIMIT') ?? 128,
-        attributePerEventCountLimit:
-          getNumberFromEnv('OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT') ?? 128,
-        attributePerLinkCountLimit:
-          getNumberFromEnv('OTEL_LINK_ATTRIBUTE_COUNT_LIMIT') ?? 128,
-      },
-    },
-    { ...config, spanLimits }
-  );
-
-  delete merged.generalLimits;
-  return merged;
-}
 
 export type LegacyBatchSpanProcessorConfig = Omit<
   BatchSpanProcessorOptions,

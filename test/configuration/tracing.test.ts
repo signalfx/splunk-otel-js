@@ -60,7 +60,9 @@ describe('tracing via config file', () => {
   });
 
   it('sets up tracing options', () => {
-    const { tracingOptions } = parseOptionsAndConfigureInstrumentations();
+    const { tracingOptions } = parseOptionsAndConfigureInstrumentations({
+      tracing: { tracerConfig: { spanLimits: { eventCountLimit: 7 } } },
+    });
 
     assert.deepStrictEqual(
       tracingOptions.tracerConfig?.resource?.attributes['string_key'],
@@ -74,15 +76,10 @@ describe('tracing via config file', () => {
 
     const tracerConfig = tracingOptions.tracerConfig;
 
-    assert.deepStrictEqual(tracerConfig.generalLimits, {
-      attributeValueLengthLimit: 4090,
-      attributeCountLimit: 110,
-    });
-
     assert.deepStrictEqual(tracerConfig.spanLimits, {
       attributeValueLengthLimit: 2500,
       attributeCountLimit: 150,
-      eventCountLimit: 151,
+      eventCountLimit: 7,
       linkCountLimit: 152,
       attributePerEventCountLimit: 153,
       attributePerLinkCountLimit: 154,

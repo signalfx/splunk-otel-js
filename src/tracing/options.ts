@@ -24,6 +24,7 @@ import {
   SpanExporter,
   SpanProcessor,
   TraceIdRatioBasedSampler,
+  type TracerProviderOptions,
 } from '@opentelemetry/sdk-trace';
 import { createRuleBasedSampler } from './RuleBasedSampler';
 import { B3Propagator, B3InjectEncoding } from '@opentelemetry/propagator-b3';
@@ -57,7 +58,6 @@ import { SplunkBatchSpanProcessor } from './SplunkBatchSpanProcessor';
 import { Resource, resourceFromAttributes } from '@opentelemetry/resources';
 import { NextJsSpanProcessor } from './NextJsSpanProcessor';
 import type {
-  NodeTracerConfig,
   SpanExporterFactory,
   StartTracingOptions,
   TracingOptions,
@@ -169,46 +169,46 @@ export function _setDefaultOptions(
   );
 
   const extraTracerConfig = options.tracerConfig || {};
+  const spanLimits = extraTracerConfig.spanLimits;
 
-  const tracerConfig: NodeTracerConfig = {
+  const tracerConfig: TracerProviderOptions = {
     resource,
-    generalLimits: {
-      attributeCountLimit: getConfigNumber(
-        'OTEL_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      attributeValueLengthLimit: getConfigNumber(
-        'OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT',
-        DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT
-      ),
-    },
-    spanLimits: {
-      attributeValueLengthLimit: getConfigNumber(
-        'OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT',
-        DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT
-      ),
-      attributeCountLimit: getConfigNumber(
-        'OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      linkCountLimit: getConfigNumber(
-        'OTEL_SPAN_LINK_COUNT_LIMIT',
-        DEFAULT_SPAN_LINK_COUNT_LIMIT
-      ),
-      eventCountLimit: getConfigNumber(
-        'OTEL_SPAN_EVENT_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      attributePerEventCountLimit: getConfigNumber(
-        'OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      attributePerLinkCountLimit: getConfigNumber(
-        'OTEL_LINK_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-    },
     ...extraTracerConfig,
+    spanLimits: {
+      attributeValueLengthLimit:
+        spanLimits?.attributeValueLengthLimit ??
+        getConfigNumber(
+          [
+            'OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT',
+            'OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT',
+          ],
+          DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT
+        ),
+      attributeCountLimit:
+        spanLimits?.attributeCountLimit ??
+        getConfigNumber(
+          ['OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT', 'OTEL_ATTRIBUTE_COUNT_LIMIT'],
+          DEFAULT_COUNT_LIMIT
+        ),
+      linkCountLimit:
+        spanLimits?.linkCountLimit ??
+        getConfigNumber(
+          'OTEL_SPAN_LINK_COUNT_LIMIT',
+          DEFAULT_SPAN_LINK_COUNT_LIMIT
+        ),
+      eventCountLimit:
+        spanLimits?.eventCountLimit ??
+        getConfigNumber('OTEL_SPAN_EVENT_COUNT_LIMIT', DEFAULT_COUNT_LIMIT),
+      attributePerEventCountLimit:
+        spanLimits?.attributePerEventCountLimit ??
+        getConfigNumber(
+          'OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT',
+          DEFAULT_COUNT_LIMIT
+        ),
+      attributePerLinkCountLimit:
+        spanLimits?.attributePerLinkCountLimit ??
+        getConfigNumber('OTEL_LINK_ATTRIBUTE_COUNT_LIMIT', DEFAULT_COUNT_LIMIT),
+    },
     sampler: resolveSampler(extraTracerConfig.sampler),
   };
 

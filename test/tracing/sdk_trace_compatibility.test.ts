@@ -16,87 +16,8 @@
 
 import { strict as assert } from 'assert';
 import { test } from 'node:test';
-import {
-  InMemorySpanExporter,
-  SimpleSpanProcessor,
-  TracerProvider,
-} from '@opentelemetry/sdk-trace';
-import {
-  toBatchSpanProcessorOptions,
-  toTracerProviderOptions,
-} from '../../src/tracing/sdkTraceCompatibility';
-
-test('legacy tracer limits still apply to recorded spans', () => {
-  const previousCountLimit = process.env.OTEL_ATTRIBUTE_COUNT_LIMIT;
-  const previousValueLimit = process.env.OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT;
-  process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = '2';
-  process.env.OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT = '4';
-
-  try {
-    const exporter = new InMemorySpanExporter();
-    const provider = new TracerProvider(
-      toTracerProviderOptions({
-        generalLimits: { attributeCountLimit: 1 },
-        spanProcessors: [new SimpleSpanProcessor({ exporter })],
-      })
-    );
-    const span = provider.getTracer('test').startSpan('limited span');
-    span.setAttribute('first', '123456');
-    span.setAttribute('second', 'ignored');
-    span.end();
-
-    assert.deepEqual(exporter.getFinishedSpans()[0].attributes, {
-      first: '1234',
-    });
-  } finally {
-    if (previousCountLimit === undefined) {
-      delete process.env.OTEL_ATTRIBUTE_COUNT_LIMIT;
-    } else {
-      process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = previousCountLimit;
-    }
-    if (previousValueLimit === undefined) {
-      delete process.env.OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT;
-    } else {
-      process.env.OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT = previousValueLimit;
-    }
-  }
-});
-
-test('partial span limits retain standard event and link environment limits', () => {
-  const previousEventLimit = process.env.OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT;
-  const previousLinkLimit = process.env.OTEL_LINK_ATTRIBUTE_COUNT_LIMIT;
-  process.env.OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT = '17';
-  process.env.OTEL_LINK_ATTRIBUTE_COUNT_LIMIT = '23';
-
-  try {
-    const options = toTracerProviderOptions({
-      spanLimits: { eventCountLimit: 7 },
-    });
-    assert.equal(options.spanLimits?.eventCountLimit, 7);
-    assert.equal(options.spanLimits?.attributePerEventCountLimit, 17);
-    assert.equal(options.spanLimits?.attributePerLinkCountLimit, 23);
-
-    const overridden = toTracerProviderOptions({
-      spanLimits: {
-        attributePerEventCountLimit: 5,
-        attributePerLinkCountLimit: 6,
-      },
-    });
-    assert.equal(overridden.spanLimits?.attributePerEventCountLimit, 5);
-    assert.equal(overridden.spanLimits?.attributePerLinkCountLimit, 6);
-  } finally {
-    if (previousEventLimit === undefined) {
-      delete process.env.OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT;
-    } else {
-      process.env.OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT = previousEventLimit;
-    }
-    if (previousLinkLimit === undefined) {
-      delete process.env.OTEL_LINK_ATTRIBUTE_COUNT_LIMIT;
-    } else {
-      process.env.OTEL_LINK_ATTRIBUTE_COUNT_LIMIT = previousLinkLimit;
-    }
-  }
-});
+import { InMemorySpanExporter } from '@opentelemetry/sdk-trace';
+import { toBatchSpanProcessorOptions } from '../../src/tracing/sdkTraceCompatibility';
 
 test('legacy batch settings retain environment fallbacks and explicit overrides', () => {
   const previousQueueSize = process.env.OTEL_BSP_MAX_QUEUE_SIZE;
