@@ -31,20 +31,26 @@
  */
 import { _setDefaultOptions } from '../../src/profiling';
 import { parseOptionsAndConfigureInstrumentations } from '../../src/instrumentations';
+import {
+  configGetSampler,
+  resetConfiguration,
+  setGlobalConfiguration,
+} from '../../src/configuration';
 import { strict as assert } from 'assert';
-import { before, describe, it } from 'node:test';
-import { loadAndSetExampleConfig } from './utils';
+import { beforeEach, describe, it } from 'node:test';
+import { loadAndSetExampleConfig, parseConfigYaml } from './utils';
 import { startTracing } from '../../src/tracing';
 import * as otel from '@opentelemetry/api';
 import { SplunkBatchSpanProcessor } from '../../src/tracing/SplunkBatchSpanProcessor';
-import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
-import { OTLPTraceExporter as GrpcOTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
+import { SplunkSimpleSpanProcessor } from '../../src/tracing/SplunkSimpleSpanProcessor';
 import {
+  type Sampler,
+  SamplingDecision,
+  RandomIdGenerator,
   AlwaysOffSampler,
   AlwaysOnSampler,
   ConsoleSpanExporter,
   ParentBasedSampler,
-  SimpleSpanProcessor,
   TraceIdRatioBasedSampler,
 } from '@opentelemetry/sdk-trace';
 import {
@@ -55,12 +61,85 @@ import { B3Propagator } from '@opentelemetry/propagator-b3';
 import { AWSXRayPropagator } from '@opentelemetry/propagator-aws-xray';
 
 describe('tracing via config file', () => {
-  before(() => {
+  beforeEach(() => {
     loadAndSetExampleConfig();
   });
 
+  it('uses the parent-based default and composes always_record with a nested sampler', (t) => {
+    t.after(resetConfiguration);
+    setGlobalConfiguration(parseConfigYaml('file_format: "1.2"'));
+    const decision = (sampler: Sampler) =>
+      sampler.shouldSample(
+        otel.ROOT_CONTEXT,
+        'a'.repeat(32),
+        'operation',
+        otel.SpanKind.CLIENT,
+        {},
+        []
+      ).decision;
+    assert.ok(configGetSampler() instanceof ParentBasedSampler);
+    setGlobalConfiguration(
+      parseConfigYaml(`
+file_format: "1.2"
+tracer_provider:
+  processors: [{simple: {exporter: {console: null}}}]
+  id_generator: {random: null}
+  sampler:
+    always_record:
+      root:
+        parent_based:
+          root: {always_off: null}
+`)
+    );
+    assert.equal(decision(configGetSampler()!), SamplingDecision.RECORD);
+    assert.ok(
+      parseOptionsAndConfigureInstrumentations().tracingOptions.tracerConfig
+        .idGenerator instanceof RandomIdGenerator
+    );
+  });
+
+  it('applies composite sampling rules in order to span kinds, parents and array attributes', () => {
+    setGlobalConfiguration(
+      parseConfigYaml(`file_format: "1.2"
+tracer_provider:
+  processors: [{simple: {exporter: {console: null}}}]
+  sampler:
+    composite/development:
+      parent_threshold:
+        root:
+          rule_based:
+            rules:
+              - attribute_values: {key: retry, values: ["2"]}
+                attribute_patterns: {key: path, included: ["/a.?"], excluded: ["/a.z"]}
+                span_kinds: [server]
+                parent: [none]
+                sampler: {probability: {ratio: 1}}
+              - sampler: {always_off: null}
+`)
+    );
+    const sampler = configGetSampler()!;
+    const decide = (path: string, kind = otel.SpanKind.SERVER) =>
+      sampler.shouldSample(
+        otel.ROOT_CONTEXT,
+        'a'.repeat(32),
+        'request',
+        kind,
+        { retry: [1, 2], path },
+        []
+      ).decision;
+    assert.equal(decide('/a.x'), SamplingDecision.RECORD_AND_SAMPLED);
+    assert.equal(decide('/a.z'), SamplingDecision.NOT_RECORD);
+    assert.equal(decide('/axx'), SamplingDecision.NOT_RECORD);
+    assert.equal(
+      decide('/a.x', otel.SpanKind.CLIENT),
+      SamplingDecision.NOT_RECORD
+    );
+  });
+
   it('sets up tracing options', () => {
-    const { tracingOptions } = parseOptionsAndConfigureInstrumentations();
+    const { tracingOptions } = parseOptionsAndConfigureInstrumentations({
+      tracing: { tracerConfig: { spanLimits: { eventCountLimit: 7 } } },
+    });
 
     assert.deepStrictEqual(
       tracingOptions.tracerConfig?.resource?.attributes['string_key'],
@@ -74,15 +153,10 @@ describe('tracing via config file', () => {
 
     const tracerConfig = tracingOptions.tracerConfig;
 
-    assert.deepStrictEqual(tracerConfig.generalLimits, {
-      attributeValueLengthLimit: 4090,
-      attributeCountLimit: 110,
-    });
-
     assert.deepStrictEqual(tracerConfig.spanLimits, {
       attributeValueLengthLimit: 2500,
       attributeCountLimit: 150,
-      eventCountLimit: 151,
+      eventCountLimit: 7,
       linkCountLimit: 152,
       attributePerEventCountLimit: 153,
       attributePerLinkCountLimit: 154,
@@ -109,7 +183,27 @@ describe('tracing via config file', () => {
     ]);
   });
 
-  it('sets up the tracing pipeline', async () => {
+  it('sets up the tracing pipeline without using batching environment variables', async (t) => {
+    const batchingEnvironment = {
+      OTEL_BSP_MAX_QUEUE_SIZE: '4096',
+      OTEL_BSP_MAX_EXPORT_BATCH_SIZE: '64',
+      OTEL_BSP_SCHEDULE_DELAY: '6000',
+      OTEL_BSP_EXPORT_TIMEOUT: '10000',
+    };
+    const previousEnvironment = Object.keys(batchingEnvironment).map(
+      (key) => [key, process.env[key]] as const
+    );
+    Object.assign(process.env, batchingEnvironment);
+    t.after(() => {
+      for (const [key, value] of previousEnvironment) {
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      }
+    });
+
     const { tracingOptions } = parseOptionsAndConfigureInstrumentations();
 
     startTracing(tracingOptions);
@@ -141,7 +235,6 @@ describe('tracing via config file', () => {
 
       const exporter = p1['_exporter'];
 
-      assert.ok(exporter instanceof OTLPTraceExporter);
       const exporterParams =
         exporter['_delegate']['_transport']['_transport']['_parameters'];
 
@@ -166,19 +259,19 @@ describe('tracing via config file', () => {
 
       const exporter = p2['_exporter'];
 
-      assert.deepStrictEqual(exporter['_delegate']['_timeout'], 12000);
-      assert.ok(exporter instanceof GrpcOTLPTraceExporter);
-
-      const transport = exporter['_delegate']['_transport']['_parameters'];
-      assert.deepStrictEqual(transport['address'], 'localhost:4317');
-      assert.deepStrictEqual(transport['compression'], 'gzip');
-
-      const metadata = transport.metadata();
-      assert.deepStrictEqual(metadata.get('api-key'), ['1234']);
+      const transport =
+        exporter['_delegate']['_transport']['_transport']['_parameters'];
+      assert.deepStrictEqual(transport.timeoutMillis, 12000);
+      assert.deepStrictEqual(transport.url, 'http://localhost:4320/v1/traces');
+      assert.deepStrictEqual(transport.compression, 'gzip');
+      assert.deepStrictEqual(await transport.headers(), {
+        'api-key': '1234',
+        'Content-Type': 'application/json',
+      });
     }
 
     {
-      assert.ok(p3 instanceof SimpleSpanProcessor);
+      assert.ok(p3 instanceof SplunkSimpleSpanProcessor);
       const exporter = p3['_exporter'];
       assert.ok(exporter instanceof ConsoleSpanExporter);
     }

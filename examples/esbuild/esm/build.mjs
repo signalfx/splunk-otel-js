@@ -5,7 +5,7 @@ build({
   entryPoints: ['src/index.mjs'],
   bundle: true,
   platform: 'node',
-  target: 'node18',
+  target: 'node22.15',
   format: 'esm',
   outfile: 'dist_bundle/bundle.mjs',
   plugins: [

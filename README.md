@@ -26,6 +26,8 @@ If you're using the SignalFx Tracing Library for Node and want to migrate to the
 
 ## Get started
 
+Version 5.x requires Node.js 22.15.0 or later and uses OpenTelemetry JS SDK 3.x. Applications that import the OpenTelemetry API directly should use `@opentelemetry/api` 1.10.x. See [Upgrading to 5.x](docs/advanced-config.md#upgrading-to-5x).
+
 For complete instructions on how to get started with the Splunk Distribution of OpenTelemetry JS, see [Instrument a Node application for Splunk Observability Cloud](https://quickdraw.splunk.com/redirect/?product=Observability&version=current&location=nodejs.application.gdi) in the official documentation.
 
 For Cloud Foundry / PCF deployments, see the [Cloud Foundry buildpack](buildpacks/cloudfoundry/README.md).

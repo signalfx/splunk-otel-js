@@ -16,6 +16,9 @@
 
 import {
   findAttribute,
+  defaultServiceName,
+  getEnvArray,
+  getNonEmptyEnvVar,
   parseEnvBooleanString,
   parseLogLevel,
   toDiagLogLevel,
@@ -24,28 +27,18 @@ import { startMetrics, StartMetricsOptions } from './metrics';
 import { StartProfilingOptions } from './profiling';
 import { ProfilingController } from './profiling/ProfilingController';
 import type { EnvVarKey, LogLevel } from './types';
+import { startTracing, stopTracing, type StartTracingOptions } from './tracing';
 import {
-  getLoadedInstrumentations,
-  startTracing,
-  stopTracing,
-  StartTracingOptions,
-} from './tracing';
-import { parseOptionsAndConfigureInstrumentations } from './instrumentations';
-import {
-  diag,
-  DiagConsoleLogger,
-  DiagLogLevel,
-  metrics as metricsApi,
-  MeterOptions,
-  createNoopMeter,
-} from '@opentelemetry/api';
+  getInstrumentationMeterProvider,
+  parseOptionsAndConfigureInstrumentations,
+} from './instrumentations';
+import { diag, DiagConsoleLogger, DiagLogLevel } from '@opentelemetry/api';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import { StartLoggingOptions, startLogging } from './logging';
 import { startOpAMP, type StartOpAMPOptions, type OpAMPHandle } from './opamp';
 import {
   getEffectiveState,
   recordEffectiveState,
-  resetEffectiveState,
 } from './opamp/effective-state';
 import { startSecureapp } from './secureapp';
 import type { StartSecureappOptions } from './secureapp/types';
@@ -56,14 +49,18 @@ import {
   startSnapshotProfiling,
   stopSnapshotProfiling,
 } from './tracing/snapshots/Snapshots';
-import { getEnvValueByPrecedence } from './utils';
 import {
   getNonEmptyConfigVar,
   getConfigBoolean,
+  hasDeclarativeConfig,
+  registerInstrumentationConfig,
   setGlobalConfiguration,
-  loadConfiguration,
 } from './configuration';
-import { readFileSync } from 'node:fs';
+import {
+  type DistroConfiguration,
+  loadConfigurationFile,
+} from './configuration/file';
+import { extname } from 'node:path';
 
 export interface Options {
   accessToken: string;
@@ -84,16 +81,16 @@ export interface Options {
 interface RunningState {
   metrics: ReturnType<typeof startMetrics> | null;
   profilingController: ProfilingController | null;
-  tracing: ReturnType<typeof startTracing> | null;
+  stopTracing?: typeof stopTracing;
   logging: ReturnType<typeof startLogging> | null;
   opamp: OpAMPHandle | null;
   secureapp: ReturnType<typeof startSecureapp> | null;
+  unregisterConfigProvider?: () => void;
 }
 
 const running: RunningState = {
   metrics: null,
   profilingController: null,
-  tracing: null,
   logging: null,
   opamp: null,
   secureapp: null,
@@ -107,38 +104,74 @@ function isFeatureEnabled<T>(
   return option ?? parseEnvBooleanString(getNonEmptyConfigVar(envVar)) ?? def;
 }
 
-export const start = (options: Partial<Options> = {}) => {
+export const start = (options: Partial<Options> = {}) =>
+  startSdk(options, false);
+
+export const startAutoInstrumentation = () => startSdk({}, true);
+
+function startSdk(options: Partial<Options>, autoInstrument: boolean) {
   if (
     running.logging ||
     running.metrics ||
     running.profilingController ||
-    running.tracing
+    running.stopTracing
   ) {
     throw new Error('Splunk APM already started');
   }
 
-  const configFilePath = getEnvValueByPrecedence([
-    'OTEL_CONFIG_FILE',
-    'OTEL_EXPERIMENTAL_CONFIG_FILE',
-  ]);
+  const configFilePath = getNonEmptyEnvVar('OTEL_CONFIG_FILE');
+  let configuration: DistroConfiguration | undefined;
+  let diagnosticLevel: DiagLogLevel | undefined;
+  function configureDiagnostics(value?: string) {
+    const level = options.logLevel
+      ? toDiagLogLevel(options.logLevel)
+      : parseLogLevel(value);
+    if (level !== DiagLogLevel.NONE && level !== diagnosticLevel)
+      diag.setLogger(new DiagConsoleLogger(), level);
+    diagnosticLevel = level;
+  }
+
   if (configFilePath) {
-    const content = readFileSync(configFilePath, { encoding: 'utf-8' });
-    const configuration = loadConfiguration(content);
-    setGlobalConfiguration(configuration);
-
-    if (configuration.disabled === true) {
-      return;
+    if (!['.yaml', '.yml'].includes(extname(configFilePath))) {
+      throw new Error(
+        `OpenTelemetry configuration file must have a .yaml or .yml extension: ${configFilePath}`
+      );
     }
+    try {
+      configuration = loadConfigurationFile(
+        configFilePath,
+        configureDiagnostics
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message.includes(configFilePath))
+        throw error;
+      throw new Error(
+        `Invalid OpenTelemetry configuration file ${configFilePath}: ${error instanceof Error ? error.message : error}`
+      );
+    }
+    if (configuration.disabled === true) return;
   }
 
-  const logLevel = options.logLevel
-    ? toDiagLogLevel(options.logLevel)
-    : parseLogLevel(getNonEmptyConfigVar('OTEL_LOG_LEVEL'));
-
-  if (logLevel !== DiagLogLevel.NONE) {
-    diag.setLogger(new DiagConsoleLogger(), logLevel);
+  if (autoInstrument) {
+    const packages = configuration
+      ? configuration.distribution?.splunk?.package_name_filter
+      : getEnvArray('SPLUNK_AUTOINSTRUMENT_PACKAGE_NAMES');
+    if (packages && !packages.includes(defaultServiceName())) return;
   }
 
+  if (configuration) setGlobalConfiguration(configuration);
+  try {
+    configureDiagnostics(getNonEmptyConfigVar('OTEL_LOG_LEVEL'));
+    startSignals(options);
+  } catch (error) {
+    void stop().catch((err) =>
+      diag.warn('Error shutting down after SDK startup failed', err)
+    );
+    throw error;
+  }
+}
+
+function startSignals(options: Partial<Options>) {
   const envResource = getDetectedResource();
 
   const serviceName =
@@ -162,6 +195,7 @@ export const start = (options: Partial<Options> = {}) => {
     opampOptions,
     secureappOptions,
   } = parseOptionsAndConfigureInstrumentations(options);
+  running.unregisterConfigProvider = registerInstrumentationConfig();
 
   // Remote configuration requires OpAMP (the transport) and its own opt-in
   // flag. When enabled, server-pushed config can start/stop profiling at
@@ -226,10 +260,6 @@ export const start = (options: Partial<Options> = {}) => {
     isFeatureEnabled(options.tracing, 'SPLUNK_TRACING_ENABLED', true)
   );
   recordEffectiveState({ tracingEnabled });
-  if (tracingEnabled) {
-    running.tracing = startTracing(tracingOptions);
-  }
-
   const secureappEnabled = isFeatureEnabled(
     options.secureapp,
     'SPLUNK_SECUREAPP_AGENT_ENABLED',
@@ -274,14 +304,16 @@ export const start = (options: Partial<Options> = {}) => {
     );
   }
 
-  const meterProvider = getConfigBoolean(
-    'SPLUNK_INSTRUMENTATION_METRICS_ENABLED',
-    false
-  )
-    ? metricsApi.getMeterProvider()
-    : createNoopMeterProvider();
-  for (const instrumentation of getLoadedInstrumentations()) {
-    instrumentation.setMeterProvider(meterProvider);
+  // A file can configure propagation without declaring a tracer provider.
+  if (tracingEnabled || hasDeclarativeConfig()) {
+    // Instrumentation setup can throw after tracing has installed globals.
+    running.stopTracing = stopTracing;
+    startTracing(tracingOptions, {
+      enableTracerProvider: tracingEnabled,
+      enableInstrumentations:
+        tracingEnabled || loggingEnabled || metricsEnabled,
+      meterProvider: getInstrumentationMeterProvider(),
+    });
   }
 
   // Start OpAMP last so that, by the time it builds its first effective-config
@@ -294,20 +326,6 @@ export const start = (options: Partial<Options> = {}) => {
     }
     running.opamp = startOpAMP(opampOptions);
   }
-};
-
-function createNoopMeterProvider() {
-  const meter = createNoopMeter();
-  return {
-    getMeter(_name: string, _version?: string, _options?: MeterOptions) {
-      return meter;
-    },
-    // AWS Lambda instrumentation check for the existence of forceFlush,
-    // if it does not exist, an error is logged for each span.
-    forceFlush() {
-      return Promise.resolve();
-    },
-  };
 }
 
 export const stop = async () => {
@@ -316,6 +334,11 @@ export const stop = async () => {
   if (running.opamp) {
     promises.push(running.opamp.stop());
     running.opamp = null;
+  }
+
+  if (running.stopTracing) {
+    promises.push(running.stopTracing());
+    running.stopTracing = undefined;
   }
 
   if (running.logging) {
@@ -328,16 +351,7 @@ export const stop = async () => {
     running.metrics = null;
   }
 
-  if (running.tracing) {
-    promises.push(stopTracing());
-    running.tracing = null;
-  }
-
-  // The snapshot profiler is owned by a module-level singleton, not `running`.
-  // It may have been registered for snapshot profiling or pre-registered
-  // (inactive) for remote config; stopping is a no-op when neither applies.
-  // Detaches its exit listener and clears its collection loop so start()/stop()
-  // cycles do not leak.
+  // An inactive snapshot profiler still owns a collection timer.
   promises.push(stopSnapshotProfiling());
 
   if (running.profilingController) {
@@ -350,9 +364,8 @@ export const stop = async () => {
     running.secureapp = null;
   }
 
-  // Clear recorded effective state so a subsequent start() does not report
-  // stale endpoints/feature state from this run.
-  resetEffectiveState();
+  running.unregisterConfigProvider?.();
+  running.unregisterConfigProvider = undefined;
 
   return Promise.all(promises);
 };

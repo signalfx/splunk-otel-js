@@ -13,18 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { isSpanContextValid, trace } from '@opentelemetry/api';
 import type { Context } from '@opentelemetry/api';
-import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { loadExtension } from '.';
+import { SamplingContextManager } from './SamplingContextManager';
 import { logProfilingWarning } from './diagnostics';
 import type { SignalSamplingExtension } from './types';
 
-export class SigprofProfilingContextManager extends AsyncLocalStorageContextManager {
-  private readonly _contextStorage = new AsyncLocalStorage<
-    object | 1 | undefined
-  >();
+export class SigprofProfilingContextManager extends SamplingContextManager<
+  object | 1
+> {
   // Zero caches a context without valid span IDs; undefined means a cache miss.
   private readonly _tokens = new WeakMap<Context, object | 0>();
   private readonly _extension: SignalSamplingExtension;
@@ -50,23 +48,9 @@ export class SigprofProfilingContextManager extends AsyncLocalStorageContextMana
     this._registerStorage();
   }
 
-  with<A extends unknown[], F extends (...args: A) => ReturnType<F>>(
-    context: Context,
-    fn: F,
-    thisArg?: ThisParameterType<F>,
-    ...args: A
-  ): ReturnType<F> {
-    const token = this._tokens.get(context) ?? this._registerToken(context);
-    // Clear any parent token when no token is available for this activation.
-    return this._contextStorage.run(token === 0 ? undefined : token, () =>
-      super.with(context, fn, thisArg, ...args)
-    );
-  }
-
   disable(): this {
     this._extension.clearContextStorage(this._contextStorage);
     this._storageRegistered = false;
-    this._contextStorage.disable();
     return super.disable();
   }
 
@@ -117,5 +101,10 @@ export class SigprofProfilingContextManager extends AsyncLocalStorageContextMana
       }
       return 0;
     }
+  }
+
+  protected override _token(context: Context): object | undefined {
+    const token = this._tokens.get(context) ?? this._registerToken(context);
+    return token === 0 ? undefined : token;
   }
 }

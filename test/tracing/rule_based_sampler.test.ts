@@ -16,7 +16,7 @@
 
 import { strict as assert } from 'assert';
 import { after, test } from 'node:test';
-import { ROOT_CONTEXT, SpanKind } from '@opentelemetry/api';
+import { diag, ROOT_CONTEXT, SpanKind } from '@opentelemetry/api';
 import {
   InMemorySpanExporter,
   Sampler,
@@ -123,12 +123,13 @@ test('RuleBasedSampler: defaults to always_on when arg is undefined', () => {
   );
 });
 
-test('Tracing: OTEL_TRACES_SAMPLER=rules uses composite sampler', async () => {
+test('Tracing: OTEL_TRACES_SAMPLER=rules uses composite sampler', async (t) => {
   process.env.OTEL_TRACES_SAMPLER = 'rules';
   process.env.OTEL_TRACES_SAMPLER_ARG =
     'drop=/healthcheck;drop=/ready;fallback=parentbased_always_on';
 
   const exporter = new InMemorySpanExporter();
+  const diagError = t.mock.method(diag, 'error');
   let spanProcessor: SpanProcessor;
   const [server, url] = await setupServer();
 
@@ -150,6 +151,12 @@ test('Tracing: OTEL_TRACES_SAMPLER=rules uses composite sampler', async () => {
   });
 
   startTracing(tracingOptions);
+  assert.equal(
+    diagError.mock.calls.some(({ arguments: [message] }) =>
+      String(message).includes('OTEL_TRACES_SAMPLER')
+    ),
+    false
+  );
 
   await Promise.all([
     doRequest(`${url}/healthcheck`),

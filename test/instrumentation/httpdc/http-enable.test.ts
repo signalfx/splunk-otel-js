@@ -35,6 +35,8 @@ import { ContextManager } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import {
   ATTR_CLIENT_ADDRESS,
+  ATTR_ERROR_TYPE,
+  ATTR_URL_QUERY,
   ATTR_HTTP_REQUEST_METHOD,
   ATTR_HTTP_RESPONSE_STATUS_CODE,
   ATTR_HTTP_ROUTE,
@@ -47,30 +49,11 @@ import {
   ATTR_URL_PATH,
   ATTR_URL_SCHEME,
   HTTP_REQUEST_METHOD_VALUE_GET,
-  NETTRANSPORTVALUES_IP_TCP,
-  SEMATTRS_HTTP_CLIENT_IP,
-  SEMATTRS_HTTP_FLAVOR,
-  SEMATTRS_HTTP_HOST,
-  SEMATTRS_HTTP_METHOD,
-  SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH_UNCOMPRESSED,
-  SEMATTRS_HTTP_ROUTE,
-  SEMATTRS_HTTP_SCHEME,
-  SEMATTRS_HTTP_STATUS_CODE,
-  SEMATTRS_HTTP_TARGET,
-  SEMATTRS_HTTP_URL,
-  SEMATTRS_NET_HOST_IP,
-  SEMATTRS_NET_HOST_NAME,
-  SEMATTRS_NET_HOST_PORT,
-  SEMATTRS_NET_PEER_IP,
-  SEMATTRS_NET_PEER_NAME,
-  SEMATTRS_NET_PEER_PORT,
-  SEMATTRS_NET_TRANSPORT,
 } from '@opentelemetry/semantic-conventions';
 import type { ClientRequest, IncomingMessage, ServerResponse } from 'http';
 import { getRPCMetadata, RPCType } from '@opentelemetry/core';
-import { HTTP_STATUS_TEXT } from '../../../src/instrumentations/httpdc/semconv';
 import { HttpDcInstrumentation } from '../../../src/instrumentations/httpdc/httpdc';
-import { isWrapped, SemconvStability } from '@opentelemetry/instrumentation';
+import { isWrapped } from '@opentelemetry/instrumentation';
 
 const instrumentation = new HttpDcInstrumentation();
 instrumentation.enable();
@@ -93,7 +76,6 @@ const serverPort = 22346;
 const protocol = 'http';
 const hostname = 'localhost';
 const pathname = '/test';
-const serverName = 'my.server.name';
 const memoryExporter = new InMemorySpanExporter();
 const provider = new TracerProvider({
   spanProcessors: [new SimpleSpanProcessor({ exporter: memoryExporter })],
@@ -191,7 +173,6 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
         responseHook: responseHookFunction,
         startIncomingSpanHook: startIncomingSpanHookFunction,
         startOutgoingSpanHook: startOutgoingSpanHookFunction,
-        serverName,
       });
       instrumentation.enable();
       server = http.createServer((request, response) => {
@@ -281,33 +262,27 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
         httpStatusCode: result.statusCode!,
         httpMethod: result.method!,
         pathname,
-        resHeaders: result.resHeaders,
         reqHeaders: result.reqHeaders,
         component: 'http',
-        serverName,
       };
 
       assert.strictEqual(spans.length, 2);
       assert.strictEqual(
-        incomingSpan.attributes[SEMATTRS_HTTP_CLIENT_IP],
+        incomingSpan.attributes[ATTR_CLIENT_ADDRESS],
         '<client>'
       );
+      assert.strictEqual(incomingSpan.attributes[ATTR_SERVER_PORT], serverPort);
       assert.strictEqual(
-        incomingSpan.attributes[SEMATTRS_NET_HOST_PORT],
-        serverPort
-      );
-      assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_NET_PEER_PORT],
+        outgoingSpan.attributes[ATTR_NETWORK_PEER_PORT],
         serverPort
       );
       [
         { span: incomingSpan, kind: SpanKind.SERVER },
         { span: outgoingSpan, kind: SpanKind.CLIENT },
       ].forEach(({ span, kind }) => {
-        assert.strictEqual(span.attributes[SEMATTRS_HTTP_FLAVOR], '1.1');
         assert.strictEqual(
-          span.attributes[SEMATTRS_NET_TRANSPORT],
-          NETTRANSPORTVALUES_IP_TCP
+          span.attributes[ATTR_NETWORK_PROTOCOL_VERSION],
+          '1.1'
         );
         assertSpan(span, kind, validations);
       });
@@ -318,7 +293,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const span = memoryExporter.getFinishedSpans()[0];
 
       assert.strictEqual(span.kind, SpanKind.SERVER);
-      assert.strictEqual(span.attributes[SEMATTRS_HTTP_ROUTE], 'TheRoute');
+      assert.strictEqual(span.attributes[ATTR_HTTP_ROUTE], 'TheRoute');
       assert.strictEqual(span.name, 'GET TheRoute');
     });
 
@@ -344,7 +319,6 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
           httpStatusCode: result.statusCode!,
           httpMethod: 'GET',
           pathname: testPath,
-          resHeaders: result.resHeaders,
           reqHeaders: result.reqHeaders,
           component: 'http',
         };
@@ -373,7 +347,6 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
           httpStatusCode: result.statusCode!,
           httpMethod: 'GET',
           pathname: testPath,
-          resHeaders: result.resHeaders,
           reqHeaders: result.reqHeaders,
           component: 'http',
         };
@@ -411,7 +384,6 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
             httpStatusCode: result.statusCode!,
             httpMethod: 'GET',
             pathname: testPath,
-            resHeaders: result.resHeaders,
             reqHeaders: result.reqHeaders,
             component: 'http',
           };
@@ -476,9 +448,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       assert.strictEqual(spans.length, 2);
     });
 
-    // NOTE: Differs from the upstream test
-    // With datachannels we don't have access to the original arguments.
-    // We receive http.client.request.created and then http.client.request.error
+    // Node creates these requests before publishing their asynchronous errors.
     for (const arg of [{}, new Date(), true, 1, false, 0]) {
       it(
         `should be traceable and not throw exception in ${protocol} instrumentation when passing the following argument ${JSON.stringify(
@@ -596,7 +566,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       assert.ok(Object.keys(span.attributes).length >= 6);
     });
 
-    it('should have 1 ended span when request is aborted after receiving response', async () => {
+    it('records a client error when the request is destroyed after receiving headers', async () => {
       const testPath = '/withDelay/100';
       const promiseRequest = new Promise((resolve, reject) => {
         const req = http.request(
@@ -604,10 +574,6 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
           (resp: http.IncomingMessage) => {
             let data = '';
             resp.on('data', (chunk) => {
-              // NOTE: With datachannels the order of events is:
-              // * http.client.response.finished
-              // * http.client.request.error
-              // The response event ends the span, so this error is not actually visible.
               req.destroy(new Error('request destroyed'));
               data += chunk;
             });
@@ -626,12 +592,15 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       });
 
       await assert.rejects(promiseRequest, /Error: request destroyed/);
-      const spans = memoryExporter.getFinishedSpans();
+      await waitForFinishedSpans(2);
+      const spans = memoryExporter
+        .getFinishedSpans()
+        .filter((s) => s.kind === SpanKind.CLIENT);
       const [span] = spans;
       assert.strictEqual(spans.length, 1);
-      // NOTE: Differs from upstream (UNSET instead of ERROR) due to the comment above.
-      assert.strictEqual(span.status.code, SpanStatusCode.UNSET);
-      assert.ok(Object.keys(span.attributes).length > 7);
+      assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
+      assert.strictEqual(span.attributes[ATTR_ERROR_TYPE], 'Error');
+      assert.strictEqual(span.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE], 200);
     });
 
     it("should have 1 ended client span when request doesn't listening response", (_ctx, done) => {
@@ -658,7 +627,10 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
           assert.strictEqual(spans.length, 2);
           const span = spanByKind(SpanKind.CLIENT, spans);
           assert.ok(Object.keys(span.attributes).length > 6);
-          assert.strictEqual(span.attributes[SEMATTRS_HTTP_STATUS_CODE], 404);
+          assert.strictEqual(
+            span.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE],
+            404
+          );
           assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
           done();
         });
@@ -701,14 +673,10 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
         'response'
       );
 
-      // NOTE: Client receives the response finished event, attaching
-      // 'end' listeners won't work.
-      /*
       assert.strictEqual(
         outgoingSpan.attributes['custom incoming message attribute'],
         'end'
       );
-      */
 
       assert.strictEqual(outgoingSpan.attributes['guid'], 'user_guid');
       assert.strictEqual(outgoingSpan.attributes['span kind'], SpanKind.CLIENT);
@@ -730,37 +698,27 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       });
     });
 
-    it('should have 2 ended span when client prematurely close', async () => {
-      const promise = new Promise<void>((resolve) => {
+    it('ends both spans when the client closes a partial response', async () => {
+      await new Promise<void>((resolve, reject) => {
         const req = http.get(
           `${protocol}://${hostname}:${serverPort}/hang`,
           (res) => {
-            res.on('close', () => {});
             res.on('error', () => {});
+            res.once('close', resolve);
+            req.destroy();
           }
         );
-        // close the socket.
-        setTimeout(() => {
-          req.destroy();
-        }, 10);
-
-        req.on('error', () => {});
-
-        req.on('close', () => {
-          // yield to server to end the span.
-          setTimeout(resolve, 10);
-        });
+        req.on('error', reject);
       });
-
-      await promise;
+      await waitForFinishedSpans(2);
 
       const spans = memoryExporter.getFinishedSpans();
-      // NOTE: Original implementation produced 2 spans,
-      // but with datachannels the response is not finished quick enough.
-      assert.strictEqual(spans.length, 1);
-      const [clientSpan] = spans;
-      assert.strictEqual(clientSpan.kind, SpanKind.CLIENT);
-      assert.ok(Object.keys(clientSpan.attributes).length >= 6);
+      assert.strictEqual(spans.length, 2);
+      for (const kind of [SpanKind.CLIENT, SpanKind.SERVER]) {
+        const span = spanByKind(kind, spans);
+        assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
+        assert.ok(span.attributes[ATTR_ERROR_TYPE]);
+      }
     });
 
     it('should not end span multiple times if request socket destroyed before response completes', async () => {
@@ -820,6 +778,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       try {
         await httpRequest.get(`http://instrumentation.test:string-as-port/`);
       } catch (e) {
+        assert.ok(e instanceof Error);
         assert.match(e.message, /Invalid URL/);
       }
 
@@ -828,14 +787,14 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
     });
   });
 
-  describe('with semconv stability set to http', () => {
+  describe('stable HTTP spans', () => {
     const PORT = 22347;
     beforeEach(() => {
       memoryExporter.reset();
     });
 
     before((_ctx, done) => {
-      instrumentation.setConfig({ semconvStability: SemconvStability.STABLE });
+      instrumentation.setConfig({});
       instrumentation.enable();
       server = http.createServer((request, response) => {
         if (request.url?.includes('/premature-close')) {
@@ -963,165 +922,6 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
         [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
         [ATTR_URL_PATH]: `${pathname}/setroute`,
         [ATTR_URL_SCHEME]: protocol,
-      });
-    });
-  });
-
-  describe('with semconv stability set to http/dup', () => {
-    beforeEach(() => {
-      memoryExporter.reset();
-    });
-
-    before((_ctx, done) => {
-      instrumentation.setConfig({
-        semconvStability: SemconvStability.DUPLICATE,
-      });
-      instrumentation.enable();
-      server = http.createServer((request, response) => {
-        if (request.url?.includes('/setroute')) {
-          const rpcData = getRPCMetadata(context.active());
-          assert.ok(rpcData);
-          assert.strictEqual(rpcData.type, RPCType.HTTP);
-          assert.strictEqual(rpcData.route, undefined);
-          rpcData.route = 'TheRoute';
-        }
-        response.setHeader('Content-Type', 'application/json');
-        response.end(
-          JSON.stringify({ address: getRemoteClientAddress(request) })
-        );
-      });
-
-      server.listen(serverPort, done);
-    });
-
-    after((_ctx, done) => {
-      server.close(done);
-      instrumentation.disable();
-    });
-
-    it('should create client spans with semconv 1.27 and old 1.7', async () => {
-      const response = await httpRequest.get(
-        `${protocol}://${hostname}:${serverPort}${pathname}`
-      );
-      const spans = memoryExporter.getFinishedSpans();
-      assert.strictEqual(spans.length, 2);
-      const outgoingSpan = spans[1];
-
-      // should have only required and recommended attributes for semconv 1.27
-      assert.deepStrictEqual(outgoingSpan.attributes, {
-        // 1.27 attributes
-        [ATTR_HTTP_REQUEST_METHOD]: HTTP_REQUEST_METHOD_VALUE_GET,
-        [ATTR_SERVER_ADDRESS]: hostname,
-        [ATTR_SERVER_PORT]: serverPort,
-        [ATTR_URL_FULL]: `http://${hostname}:${serverPort}${pathname}`,
-        [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
-        [ATTR_NETWORK_PEER_ADDRESS]: response.address,
-        [ATTR_NETWORK_PEER_PORT]: serverPort,
-        [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
-
-        // 1.7 attributes
-        [SEMATTRS_HTTP_FLAVOR]: '1.1',
-        [SEMATTRS_HTTP_HOST]: `${hostname}:${serverPort}`,
-        [SEMATTRS_HTTP_METHOD]: 'GET',
-        [SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH_UNCOMPRESSED]:
-          response.data.length,
-        [SEMATTRS_HTTP_STATUS_CODE]: 200,
-        [SEMATTRS_HTTP_TARGET]: '/test',
-        [SEMATTRS_HTTP_URL]: `http://${hostname}:${serverPort}${pathname}`,
-        [SEMATTRS_NET_PEER_IP]: response.address,
-        [SEMATTRS_NET_PEER_NAME]: hostname,
-        [SEMATTRS_NET_PEER_PORT]: serverPort,
-        [SEMATTRS_NET_TRANSPORT]: 'ip_tcp',
-
-        // unspecified old names
-        [HTTP_STATUS_TEXT]: 'OK',
-      });
-    });
-
-    it('should create server spans with semconv 1.27 and old 1.7', async () => {
-      const response = await httpRequest.get(
-        `${protocol}://${hostname}:${serverPort}${pathname}`
-      );
-      const spans = memoryExporter.getFinishedSpans();
-      assert.strictEqual(spans.length, 2);
-      const incomingSpan = spans[0];
-      const body = JSON.parse(response.data);
-
-      // should have only required and recommended attributes for semconv 1.27
-      assert.deepStrictEqual(incomingSpan.attributes, {
-        // 1.27 attributes
-        [ATTR_CLIENT_ADDRESS]: body.address,
-        [ATTR_HTTP_REQUEST_METHOD]: HTTP_REQUEST_METHOD_VALUE_GET,
-        [ATTR_SERVER_ADDRESS]: hostname,
-        [ATTR_SERVER_PORT]: serverPort,
-        [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
-        [ATTR_NETWORK_PEER_ADDRESS]: body.address,
-        [ATTR_NETWORK_PEER_PORT]: response.clientRemotePort,
-        [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
-        [ATTR_URL_PATH]: pathname,
-        [ATTR_URL_SCHEME]: protocol,
-
-        // 1.7 attributes
-        [SEMATTRS_HTTP_FLAVOR]: '1.1',
-        [SEMATTRS_HTTP_HOST]: `${hostname}:${serverPort}`,
-        [SEMATTRS_HTTP_METHOD]: 'GET',
-        [SEMATTRS_HTTP_SCHEME]: protocol,
-        [SEMATTRS_HTTP_STATUS_CODE]: 200,
-        [SEMATTRS_HTTP_TARGET]: '/test',
-        [SEMATTRS_HTTP_URL]: `http://${hostname}:${serverPort}${pathname}`,
-        [SEMATTRS_NET_TRANSPORT]: 'ip_tcp',
-        [SEMATTRS_NET_HOST_IP]: body.address,
-        [SEMATTRS_NET_HOST_NAME]: hostname,
-        [SEMATTRS_NET_HOST_PORT]: serverPort,
-        [SEMATTRS_NET_PEER_IP]: body.address,
-        [SEMATTRS_NET_PEER_PORT]: response.clientRemotePort,
-
-        // unspecified old names
-        [HTTP_STATUS_TEXT]: 'OK',
-      });
-    });
-
-    it('should create server spans with semconv 1.27 and old 1.7 including http.route if RPC metadata is available', async () => {
-      const response = await httpRequest.get(
-        `${protocol}://${hostname}:${serverPort}${pathname}/setroute`
-      );
-      const spans = memoryExporter.getFinishedSpans();
-      assert.strictEqual(spans.length, 2);
-      const incomingSpan = spans[0];
-      const body = JSON.parse(response.data);
-
-      // should have only required and recommended attributes for semconv 1.27
-      assert.deepStrictEqual(incomingSpan.attributes, {
-        // 1.27 attributes
-        [ATTR_CLIENT_ADDRESS]: body.address,
-        [ATTR_HTTP_REQUEST_METHOD]: HTTP_REQUEST_METHOD_VALUE_GET,
-        [ATTR_SERVER_ADDRESS]: hostname,
-        [ATTR_SERVER_PORT]: serverPort,
-        [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
-        [ATTR_NETWORK_PEER_ADDRESS]: body.address,
-        [ATTR_NETWORK_PEER_PORT]: response.clientRemotePort,
-        [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
-        [ATTR_URL_PATH]: `${pathname}/setroute`,
-        [ATTR_URL_SCHEME]: protocol,
-        [ATTR_HTTP_ROUTE]: 'TheRoute',
-
-        // 1.7 attributes
-        [SEMATTRS_HTTP_FLAVOR]: '1.1',
-        [SEMATTRS_HTTP_HOST]: `${hostname}:${serverPort}`,
-        [SEMATTRS_HTTP_METHOD]: 'GET',
-        [SEMATTRS_HTTP_SCHEME]: protocol,
-        [SEMATTRS_HTTP_STATUS_CODE]: 200,
-        [SEMATTRS_HTTP_TARGET]: `${pathname}/setroute`,
-        [SEMATTRS_HTTP_URL]: `http://${hostname}:${serverPort}${pathname}/setroute`,
-        [SEMATTRS_NET_TRANSPORT]: 'ip_tcp',
-        [SEMATTRS_NET_HOST_IP]: body.address,
-        [SEMATTRS_NET_HOST_NAME]: hostname,
-        [SEMATTRS_NET_HOST_PORT]: serverPort,
-        [SEMATTRS_NET_PEER_IP]: body.address,
-        [SEMATTRS_NET_PEER_PORT]: response.clientRemotePort,
-
-        // unspecified old names
-        [HTTP_STATUS_TEXT]: 'OK',
       });
     });
   });
@@ -1326,41 +1126,41 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       assert.strictEqual(spans.length, 2);
 
       assert.deepStrictEqual(
-        incomingSpan.attributes['http.request.header.x_client_header2'],
+        incomingSpan.attributes['http.request.header.x-client-header2'],
         ['123client']
       );
 
       assert.deepStrictEqual(
-        incomingSpan.attributes['http.response.header.x_server_header2'],
+        incomingSpan.attributes['http.response.header.x-server-header2'],
         ['123server']
       );
 
       assert.strictEqual(
-        incomingSpan.attributes['http.request.header.x_client_header1'],
+        incomingSpan.attributes['http.request.header.x-client-header1'],
         undefined
       );
 
       assert.strictEqual(
-        incomingSpan.attributes['http.response.header.x_server_header1'],
+        incomingSpan.attributes['http.response.header.x-server-header1'],
         undefined
       );
 
       assert.deepStrictEqual(
-        outgoingSpan.attributes['http.request.header.x_client_header1'],
+        outgoingSpan.attributes['http.request.header.x-client-header1'],
         ['client123']
       );
       assert.deepStrictEqual(
-        outgoingSpan.attributes['http.response.header.x_server_header1'],
+        outgoingSpan.attributes['http.response.header.x-server-header1'],
         ['server123']
       );
 
       assert.strictEqual(
-        outgoingSpan.attributes['http.request.header.x_client_header2'],
+        outgoingSpan.attributes['http.request.header.x-client-header2'],
         undefined
       );
 
       assert.strictEqual(
-        outgoingSpan.attributes['http.response.header.x_server_header2'],
+        outgoingSpan.attributes['http.response.header.x-server-header2'],
         undefined
       );
     });
@@ -1399,14 +1199,11 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       assert.strictEqual(outgoingSpan.kind, SpanKind.CLIENT);
 
       // Server shouldn't see auth in URL
-      assert.strictEqual(
-        incomingSpan.attributes[SEMATTRS_HTTP_URL],
-        `${protocol}://${hostname}:${serverPort}${pathname}`
-      );
+      assert.strictEqual(incomingSpan.attributes[ATTR_URL_PATH], pathname);
 
       // Client should have redacted auth
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://REDACTED:REDACTED@${hostname}:${serverPort}${pathname}`
       );
     });
@@ -1418,7 +1215,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}?X-Goog-Signature=REDACTED&normal=value`
       );
     });
@@ -1431,7 +1228,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://REDACTED:REDACTED@${hostname}:${serverPort}${pathname}?AWSAccessKeyId=REDACTED`
       );
     });
@@ -1443,7 +1240,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://REDACTED:REDACTED@${hostname}:${serverPort}${pathname}?sig=REDACTED`
       );
     });
@@ -1456,7 +1253,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}?X-Goog-Signature=REDACTED&=nokey&malformed=`
       );
     });
@@ -1468,7 +1265,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}?param=value&another=123`
       );
     });
@@ -1481,22 +1278,49 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}`
       );
     });
 
-    it('should not modify URLs with empty query parameters', async () => {
+    it('redacts sensitive query parameters even when their value is empty', async () => {
       await httpRequest.get(
         `${protocol}://${hostname}:${serverPort}${pathname}?sig=&empty=`
       );
       const spans = memoryExporter.getFinishedSpans();
-      const [_, outgoingSpan] = spans;
+      const [incomingSpan, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
-        `${protocol}://${hostname}:${serverPort}${pathname}?sig=&empty=`
+        incomingSpan.attributes[ATTR_URL_QUERY],
+        'sig=REDACTED&empty='
       );
+      assert.strictEqual(
+        outgoingSpan.attributes[ATTR_URL_FULL],
+        `${protocol}://${hostname}:${serverPort}${pathname}?sig=REDACTED&empty=`
+      );
+    });
+
+    it('configures client and server query redaction independently', async () => {
+      try {
+        instrumentation.setConfig({
+          redactedQueryParams: [],
+          redactedQueryParamsServer: ['view'],
+        });
+        const path = `${pathname}?sig=signature&view=details`;
+        await httpRequest.get(`${protocol}://${hostname}:${serverPort}${path}`);
+        const [incoming, outgoing] = memoryExporter.getFinishedSpans();
+        assert.strictEqual(incoming.attributes[ATTR_URL_PATH], pathname);
+        assert.strictEqual(
+          incoming.attributes[ATTR_URL_QUERY],
+          'sig=signature&view=REDACTED'
+        );
+        assert.strictEqual(
+          outgoing.attributes[ATTR_URL_FULL],
+          `${protocol}://${hostname}:${serverPort}${path}`
+        );
+      } finally {
+        instrumentation.setConfig({});
+      }
     });
 
     it('should preserve non-sensitive query parameters when sensitive ones are redacted', async () => {
@@ -1507,7 +1331,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}?normal=value&Signature=REDACTED&other=data`
       );
     });
@@ -1524,7 +1348,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}?sig=abc123&authorize=REDACTED&normal=value`
       );
     });
@@ -1541,7 +1365,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
       const [_, outgoingSpan] = spans;
 
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}?X-Goog-Signature=secret&api_key=12345&normal=value`
       );
     });
@@ -1558,7 +1382,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
 
       // This tests whether parameter name matching is case-sensitive or case-insensitive
       assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
+        outgoingSpan.attributes[ATTR_URL_FULL],
         `${protocol}://${hostname}:${serverPort}${pathname}?token=lowercase&TOKEN=REDACTED&sig=secret`
       );
     });
@@ -1581,10 +1405,7 @@ describe('HttpInstrumentation', { skip: !isSupported() }, () => {
         'sig=abc123&api_key=REDACTED&normal=value&Signature=xyz&' +
         'token=REDACTED&X-Goog-Signature=gcp&AWSAccessKeyId=aws';
 
-      assert.strictEqual(
-        outgoingSpan.attributes[SEMATTRS_HTTP_URL],
-        expectedUrl
-      );
+      assert.strictEqual(outgoingSpan.attributes[ATTR_URL_FULL], expectedUrl);
     });
   });
 });

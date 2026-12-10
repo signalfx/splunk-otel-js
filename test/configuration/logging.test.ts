@@ -30,7 +30,7 @@
  * limitations under the License.
  */
 import { startLogging, _setDefaultOptions } from '../../src/logging';
-import * as logsAPI from '@opentelemetry/api-logs';
+import { logs } from '@opentelemetry/api';
 import {
   LoggerProvider,
   SimpleLogRecordProcessor,
@@ -41,19 +41,19 @@ import { parseOptionsAndConfigureInstrumentations } from '../../src/instrumentat
 import { strict as assert } from 'assert';
 import { describe, it } from 'node:test';
 import { loadAndSetExampleConfig } from './utils';
-import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
 
 describe('logger provider via config file', () => {
   describe('startLogging', () => {
-    it('sets up the logger provider', async () => {
+    it('sets up the logger provider', async (t) => {
       loadAndSetExampleConfig();
       const { loggingOptions } = parseOptionsAndConfigureInstrumentations();
 
-      startLogging(loggingOptions);
+      const logging = startLogging(loggingOptions);
+      t.after(logging.stop);
 
       assert.deepStrictEqual(loggingOptions.serviceName, 'test_service');
 
-      const provider = logsAPI.logs.getLoggerProvider();
+      const provider = logs.getLoggerProvider();
       assert(provider instanceof LoggerProvider);
 
       const internalState = provider['_sharedState'];
@@ -84,8 +84,6 @@ describe('logger provider via config file', () => {
 
       const bspExporter = batchProcessor['_exporter'];
 
-      assert.ok(bspExporter instanceof OTLPLogExporter);
-
       const delegate = bspExporter['_delegate'];
       const transportParams =
         delegate['_transport']['_transport']['_parameters'];
@@ -97,14 +95,16 @@ describe('logger provider via config file', () => {
       );
       assert.deepStrictEqual(await transportParams.headers(), {
         'api-key': '1234',
-        'Content-Type': 'application/json',
+        'Content-Type': 'application/x-protobuf',
       });
     });
 
     it('allows overriding log processors', () => {
       const options = _setDefaultOptions({
         logRecordProcessorFactory: () => {
-          return new SimpleLogRecordProcessor(new ConsoleLogRecordExporter());
+          return new SimpleLogRecordProcessor({
+            exporter: new ConsoleLogRecordExporter(),
+          });
         },
         serviceName: '',
       });

@@ -1,11 +1,11 @@
 # Basic Example
 
 This example showcases basic integration with OpenTelemetry(OTel): automatic(HTTP calls) as well as manual([index.js](./index.js) manually creates spans) instrumentation.
-By default, the example requires the OTel Collector to run with the OTLP receiver listening on `localhost:4317`.
+By default, the example requires the OTel Collector to run with the OTLP/HTTP receiver listening on `localhost:4318`.
 
 ```shell
-# Exposing ports for OTLP/gRPC and OTLP/HTTP from collector
-docker run --name otel-collector -d -p 4317:4317 -p 4318:4318 otel/opentelemetry-collector
+# Expose the collector's OTLP/HTTP port
+docker run --name otel-collector -d -p 4318:4318 otel/opentelemetry-collector
 npm start
 ```
 

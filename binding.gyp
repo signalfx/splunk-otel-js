@@ -56,7 +56,8 @@
       }],
       ["OS == 'mac'", {
         "xcode_settings": {
-          "MACOSX_DEPLOYMENT_TARGET": "10.10",
+          # Xcode 27's libc++ requires macOS 11 or later.
+          "MACOSX_DEPLOYMENT_TARGET": "11.0",
           "OTHER_LDFLAGS": [
             # Resolve addon symbols before any SIGPROF handler can call them.
             "-Wl,-bind_at_load",

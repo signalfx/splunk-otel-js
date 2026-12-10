@@ -14,52 +14,13 @@
  * limitations under the License.
  */
 
-import { deprecate } from 'util';
-
-import {
-  startTracing as _startTracing,
-  stopTracing as _stopTracing,
-} from './tracing';
-import { startMetrics as _startMetrics } from './metrics';
 export {
   ConsoleMetricExporter,
   ConsoleMetricExporterOptions,
 } from './metrics/ConsoleMetricExporter';
-import { startProfiling as _startProfiling } from './profiling';
 export { start, stop } from './start';
 export { listEnvVars } from './utils';
 export type {
   StartSecureappOptions,
   SecureAppInstrumentationConfig,
 } from './secureapp/types';
-
-/**
- * @deprecated Use generic start() function instead
- */
-export const startMetrics = deprecate(
-  _startMetrics,
-  'startMetrics is deprecated. Use generic start() and stop() functions instead'
-);
-
-/**
- * @deprecated Use generic start() function instead
- */
-export const startProfiling = deprecate(
-  _startProfiling,
-  'startProfiling is deprecated. Use generic start() and stop() functions instead'
-);
-
-/**
- * @deprecated Use generic start() function instead
- */
-export const startTracing = deprecate(
-  _startTracing,
-  'startTracing is deprecated. Use generic start() and stop() functions instead'
-);
-/**
- * @deprecated Use generic stop() function instead
- */
-export const stopTracing = deprecate(
-  _stopTracing,
-  'stopTracing is deprecated. Use generic start() and stop() functions instead'
-);

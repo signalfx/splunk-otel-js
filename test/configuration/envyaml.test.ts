@@ -16,17 +16,57 @@
 import { beforeEach, describe, test } from 'node:test';
 import { strict as assert } from 'assert';
 
-import { loadConfiguration } from '../../src/configuration';
+import { loadConfigurationFile } from '../../src/configuration/file';
 import { join } from 'path';
 import { cleanEnvironment } from '../utils';
-import { readFileUtf8 } from './utils';
+import { parseConfigYaml } from './utils';
 
 describe('YAML environment variable substitution', () => {
   beforeEach(() => {
     cleanEnvironment();
   });
 
-  test('config types match the yaml  structure', () => {
+  test('substitutes scalar values once, preserves quoted strings and leaves keys intact', () => {
+    process.env.TEST_YAML_EMPTY = '';
+    process.env.TEST_YAML_MAP = '{unwanted: true}';
+    process.env.TEST_YAML_NESTED = '${TEST_YAML_EMPTY}';
+    const result = parseConfigYaml(
+      [
+        'file_format: "1.2"',
+        'distribution:',
+        '  example:',
+        '    ${TEST_YAML_EMPTY}:',
+        '      - ${TEST_YAML_EMPTY:--42}',
+        '      - "1.2.3"',
+        "      - '${TEST_YAML_EMPTY:-true}'",
+        '      - ${TEST_YAML_EMPTY:-123ms}',
+        '      - ${TEST_YAML_MAP}',
+        '      - ${TEST_YAML_NESTED}',
+        '      - ${TEST_YAML_EMPTY}',
+        '      - ${env:TEST_YAML_EMPTY:-true}',
+        '      - 1.2.3',
+      ].join('\n')
+    );
+    assert.deepEqual(result.distribution.example, {
+      '${TEST_YAML_EMPTY}': [
+        -42,
+        '1.2.3',
+        'true',
+        '123ms',
+        '{unwanted: true}',
+        '${TEST_YAML_EMPTY}',
+        null,
+        true,
+        '1.2.3',
+      ],
+    });
+    assert.throws(
+      () => parseConfigYaml('file_format: "1.2"\ndisabled: ${1INVALID}'),
+      /invalid env var substitution/i
+    );
+  });
+
+  test('loads the example configuration', () => {
     process.env.SPLUNK_ACCESS_TOKEN = 'hehe123';
     process.env.SPLUNK_REALM = 'eu0';
     process.env.SPLUNK_TRACE_RESPONSE_HEADER_ENABLED = 'true';
@@ -34,8 +74,9 @@ describe('YAML environment variable substitution', () => {
     process.env.SPLUNK_SNAPSHOT_SELECTION_PROBABILITY = '0.02';
     process.env.OTEL_SERVICE_NAME = 'foobar42';
 
-    const content = readFileUtf8(join(__dirname, 'example-env-config.yaml'));
-    const config = loadConfiguration(content);
+    const config = loadConfigurationFile(
+      join(__dirname, 'example-env-config.yaml')
+    );
     assert.ok(config);
 
     assert.deepStrictEqual(

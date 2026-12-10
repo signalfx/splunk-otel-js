@@ -18,7 +18,6 @@ import { strict as assert } from 'assert';
 import { describe, it, beforeEach } from 'node:test';
 import {
   getLoadedConfigurationString,
-  loadConfiguration,
   resetConfiguration,
   setGlobalConfiguration,
 } from '../../src/configuration';
@@ -31,6 +30,7 @@ import {
   _setDefaultOptions as setDefaultTracingOptions,
   otlpSpanExporterFactory,
 } from '../../src/tracing/options';
+import { parseConfigYaml } from '../configuration/utils';
 import { cleanEnvironment } from '../utils';
 
 import { parse as parseYaml } from 'yaml';
@@ -49,7 +49,6 @@ const REQUIRED_ENV_KEYS = [
   'SPLUNK_SNAPSHOT_SELECTION_PROBABILITY',
   'SPLUNK_PROFILER_CALL_STACK_INTERVAL',
   'OTEL_CONFIG_FILE',
-  'OTEL_EXPERIMENTAL_CONFIG_FILE',
 ];
 
 function parseEnvBody(content: string): Map<string, string> {
@@ -110,7 +109,6 @@ describe('EffectiveConfig', () => {
       );
       assert.strictEqual(map.get('OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'), 'null');
       assert.strictEqual(map.get('OTEL_CONFIG_FILE'), 'null');
-      assert.strictEqual(map.get('OTEL_EXPERIMENTAL_CONFIG_FILE'), 'null');
     });
 
     it('reflects resolved/effective values and drops extras', () => {
@@ -228,8 +226,8 @@ describe('EffectiveConfig', () => {
     it('drops a declared profiler from the yaml view when it failed to start', () => {
       recordEffectiveState({ profilerEnabled: false });
       setGlobalConfiguration(
-        loadConfiguration(
-          'file_format: "1.0-rc.2"\ndistribution:\n  splunk:\n' +
+        parseConfigYaml(
+          'file_format: "1.2"\ndistribution:\n  splunk:\n' +
             '    profiling:\n      always_on:\n        cpu_profiler:\n' +
             '          sampling_interval: 1001\n'
         )
@@ -249,9 +247,7 @@ describe('EffectiveConfig', () => {
       // declared locally. The reported effective config must reflect what is
       // actually running, at the interval the profiler started with.
       setGlobalConfiguration(
-        loadConfiguration(
-          'file_format: "1.0-rc.2"\ndistribution:\n  splunk: {}\n'
-        )
+        parseConfigYaml('file_format: "1.2"\ndistribution:\n  splunk: {}\n')
       );
       recordEffectiveState({ profilerEnabled: true, callStackInterval: 250 });
 
@@ -265,9 +261,7 @@ describe('EffectiveConfig', () => {
 
     it('surfaces a remote-enabled snapshot profiler with no local declaration', () => {
       setGlobalConfiguration(
-        loadConfiguration(
-          'file_format: "1.0-rc.2"\ndistribution:\n  splunk: {}\n'
-        )
+        parseConfigYaml('file_format: "1.2"\ndistribution:\n  splunk: {}\n')
       );
       recordEffectiveState({ snapshotProfilerEnabled: true });
 
@@ -282,9 +276,7 @@ describe('EffectiveConfig', () => {
       // Memory profiling only runs alongside the CPU profiler, so a memory-only
       // runtime state must not be reported.
       setGlobalConfiguration(
-        loadConfiguration(
-          'file_format: "1.0-rc.2"\ndistribution:\n  splunk: {}\n'
-        )
+        parseConfigYaml('file_format: "1.2"\ndistribution:\n  splunk: {}\n')
       );
       recordEffectiveState({
         profilerEnabled: false,
@@ -357,13 +349,13 @@ describe('EffectiveConfig', () => {
       );
     });
 
-    it('records the grpc default port when grpc protocol is selected', () => {
+    it('does not report an endpoint for a rejected gRPC exporter', () => {
       process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = 'grpc';
-      otlpSpanExporterFactory(setDefaultTracingOptions());
-      assert.strictEqual(
-        getEffectiveState().tracesEndpoint,
-        'http://localhost:4317'
+      assert.throws(
+        () => otlpSpanExporterFactory(setDefaultTracingOptions()),
+        /Unsupported OTLP traces protocol "grpc"/
       );
+      assert.equal(getEffectiveState().tracesEndpoint, undefined);
     });
   });
 
@@ -374,10 +366,10 @@ describe('EffectiveConfig', () => {
       resetEffectiveState();
     });
 
-    // Mirrors the worked example in the GDI specification's "Effective
+    // Uses HTTP for the signals in the GDI specification's "Effective
     // Declarative Config" section.
     const SPEC_EXAMPLE_YAML = `
-file_format: "1.0-rc.2"
+file_format: "1.2"
 tracer_provider:
   processors:
     - batch:
@@ -388,7 +380,7 @@ meter_provider:
   readers:
     - periodic:
         exporter:
-          otlp_grpc:
+          otlp_http:
             endpoint: http://localhost:4318/v1/metrics
 logger_provider:
   processors:
@@ -406,31 +398,27 @@ distribution:
 `;
 
     function loadAndReport(yamlContent: string) {
-      setGlobalConfiguration(loadConfiguration(yamlContent));
+      setGlobalConfiguration(parseConfigYaml(yamlContent));
       return getLoadedConfigurationString();
     }
 
     it('reports a filtered minimal view of the required fields', () => {
-      process.env.OTEL_EXPERIMENTAL_CONFIG_FILE = '/usr/otel/agent.yaml';
+      process.env.OTEL_CONFIG_FILE = '/usr/otel/agent.yaml';
+      process.env.OTEL_EXPERIMENTAL_CONFIG_FILE = '/unused/legacy.yaml';
       const config = loadAndReport(SPEC_EXAMPLE_YAML);
 
       assert.strictEqual(config.type, 'yaml');
-      // AgentConfigFile name matches the file that was actually loaded
-      // (OTEL_EXPERIMENTAL_CONFIG_FILE), including the path.
       assert.strictEqual(config.name, '/usr/otel/agent.yaml');
 
       const body = parseYaml(config.content);
-      assert.strictEqual(body.otel_config_file, null);
-      assert.strictEqual(
-        body.otel_experimental_config_file,
-        '/usr/otel/agent.yaml'
-      );
+      assert.strictEqual(body.otel_config_file, '/usr/otel/agent.yaml');
+      assert(!('otel_experimental_config_file' in body));
       assert.strictEqual(
         body.tracer_provider.processors[0].batch.exporter.otlp_http.endpoint,
         'http://localhost:4318/v1/traces'
       );
       assert.strictEqual(
-        body.meter_provider.readers[0].periodic.exporter.otlp_grpc.endpoint,
+        body.meter_provider.readers[0].periodic.exporter.otlp_http.endpoint,
         'http://localhost:4318/v1/metrics'
       );
       assert.strictEqual(
@@ -449,7 +437,7 @@ distribution:
 
     it('drops fields that are not part of the required set', () => {
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\nlog_level: debug\n' +
+        'file_format: "1.2"\nlog_level: debug\n' +
           'tracer_provider:\n  processors:\n    - batch:\n' +
           '        exporter:\n          otlp_http:\n' +
           '            endpoint: http://localhost:4318/v1/traces\n'
@@ -463,7 +451,7 @@ distribution:
 
     it('reports callgraphs.sampling_interval when configured', () => {
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ndistribution:\n  splunk:\n' +
+        'file_format: "1.2"\ndistribution:\n  splunk:\n' +
           '    profiling:\n      callgraphs:\n        sampling_interval: 10\n'
       );
 
@@ -476,7 +464,7 @@ distribution:
 
     it('reports callgraphs.selection_probability when configured', () => {
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ndistribution:\n  splunk:\n' +
+        'file_format: "1.2"\ndistribution:\n  splunk:\n' +
           '    profiling:\n      callgraphs:\n        sampling_interval: 10\n' +
           '        selection_probability: 0.25\n'
       );
@@ -493,7 +481,7 @@ distribution:
       // (SPLUNK_SNAPSHOT_PROFILER_ENABLED derives from callgraphs !== undefined),
       // so it must be reported, not dropped.
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ndistribution:\n  splunk:\n' +
+        'file_format: "1.2"\ndistribution:\n  splunk:\n' +
           '    profiling:\n      callgraphs:\n'
       );
 
@@ -511,7 +499,7 @@ distribution:
     it('reports evaluated env-variable templates, not the template text', () => {
       process.env.MY_ENDPOINT = 'http://collector.example:4318/v1/traces';
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
+        'file_format: "1.2"\ntracer_provider:\n  processors:\n' +
           '    - batch:\n        exporter:\n          otlp_http:\n' +
           '            endpoint: ${MY_ENDPOINT}\n'
       );
@@ -525,7 +513,7 @@ distribution:
 
     it('fills the default endpoint when an otlp_http exporter omits it', () => {
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
+        'file_format: "1.2"\ntracer_provider:\n  processors:\n' +
           '    - batch:\n        exporter:\n          otlp_http: {}\n'
       );
 
@@ -536,11 +524,9 @@ distribution:
       );
     });
 
-    it('appends the signal path to a host-only traces otlp_http endpoint', () => {
-      // The traces exporter factory calls ensureResourcePath, so a host-only
-      // endpoint actually exports to /v1/traces; the report must match.
+    it('uses an explicitly configured HTTP endpoint verbatim', () => {
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
+        'file_format: "1.2"\ntracer_provider:\n  processors:\n' +
           '    - batch:\n        exporter:\n          otlp_http:\n' +
           '            endpoint: http://collector:4318\n'
       );
@@ -548,13 +534,13 @@ distribution:
       const body = parseYaml(config.content);
       assert.strictEqual(
         body.tracer_provider.processors[0].batch.exporter.otlp_http.endpoint,
-        'http://collector:4318/v1/traces'
+        'http://collector:4318'
       );
     });
 
     it('leaves a fully-pathed traces endpoint unchanged', () => {
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
+        'file_format: "1.2"\ntracer_provider:\n  processors:\n' +
           '    - batch:\n        exporter:\n          otlp_http:\n' +
           '            endpoint: http://collector:4318/custom\n'
       );
@@ -567,10 +553,8 @@ distribution:
     });
 
     it('reports a host-only logs otlp_http endpoint verbatim', () => {
-      // Unlike traces/metrics, the logs exporter factory does not append a
-      // resource path, so the report must not invent one either.
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\nlogger_provider:\n  processors:\n' +
+        'file_format: "1.2"\nlogger_provider:\n  processors:\n' +
           '    - batch:\n        exporter:\n          otlp_http:\n' +
           '            endpoint: http://collector:4318\n'
       );
@@ -582,116 +566,57 @@ distribution:
       );
     });
 
-    it('fills the default gRPC endpoint when an otlp_grpc exporter omits it', () => {
-      // The SDK defaults an omitted gRPC endpoint to http://localhost:4317
-      // (no signal-specific path), so the report must not say null.
-      const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
-          '    - batch:\n        exporter:\n          otlp_grpc: {}\n'
-      );
-
-      const body = parseYaml(config.content);
-      assert.strictEqual(
-        body.tracer_provider.processors[0].batch.exporter.otlp_grpc.endpoint,
-        'http://localhost:4317'
-      );
-    });
-
-    it('reports the signal-specific env endpoint when an http exporter omits it', () => {
-      // The factory passes url: undefined, so the SDK resolves the endpoint
-      // from OTEL_EXPORTER_OTLP_TRACES_ENDPOINT. The report must reflect that
-      // rather than the localhost default.
+    it('uses the schema endpoint defaults even when OTLP environment variables are set', () => {
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://from-env:4318';
       process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT =
-        'http://collector:4318/v1/traces';
-
-      const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
-          '    - batch:\n        exporter:\n          otlp_http: {}\n'
+        'http://other-env:4318/path';
+      const body = parseYaml(
+        loadAndReport(`
+file_format: "1.2"
+tracer_provider:
+  processors:
+    - batch: {exporter: {otlp_http: {}}}
+    - simple: {exporter: {otlp_http: null}}
+meter_provider:
+  readers: [{periodic: {exporter: {otlp_http: null}}}]
+logger_provider:
+  processors: [{simple: {exporter: {otlp_http: null}}}]
+`).content
       );
-
-      const body = parseYaml(config.content);
-      assert.strictEqual(
+      assert.equal(
         body.tracer_provider.processors[0].batch.exporter.otlp_http.endpoint,
-        'http://collector:4318/v1/traces'
+        'http://localhost:4318/v1/traces'
       );
-    });
-
-    it('reports the base env endpoint with the signal path when an http exporter omits it', () => {
-      // With only OTEL_EXPORTER_OTLP_ENDPOINT set, the SDK appends the signal
-      // path; the report must match what telemetry actually uses, not localhost.
-      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://collector:4318';
-
-      const config = loadAndReport(
-        'file_format: "1.0-rc.2"\nmeter_provider:\n  readers:\n' +
-          '    - periodic:\n        exporter:\n          otlp_http: {}\n'
+      assert.equal(
+        body.tracer_provider.processors[1].simple.exporter.otlp_http.endpoint,
+        'http://localhost:4318/v1/traces'
       );
-
-      const body = parseYaml(config.content);
-      assert.strictEqual(
+      assert.equal(
         body.meter_provider.readers[0].periodic.exporter.otlp_http.endpoint,
-        'http://collector:4318/v1/metrics'
+        'http://localhost:4318/v1/metrics'
+      );
+      assert.equal(
+        body.logger_provider.processors[0].simple.exporter.otlp_http.endpoint,
+        'http://localhost:4318/v1/logs'
       );
     });
 
-    it('reports the base env endpoint with /v1/logs when a logs http exporter omits it', () => {
-      // Even though a configured logs endpoint is used verbatim, an omitted one
-      // resolves through the SDK precedence, which appends /v1/logs to the base.
-      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://collector:4318';
-
-      const config = loadAndReport(
-        'file_format: "1.0-rc.2"\nlogger_provider:\n  processors:\n' +
-          '    - batch:\n        exporter:\n          otlp_http: {}\n'
-      );
-
-      const body = parseYaml(config.content);
-      assert.strictEqual(
-        body.logger_provider.processors[0].batch.exporter.otlp_http.endpoint,
-        'http://collector:4318/v1/logs'
-      );
-    });
-
-    it('reports the base env endpoint when a gRPC exporter omits it', () => {
-      // gRPC has no resource path: the SDK uses the base endpoint as-is.
-      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://collector:4317';
-
-      const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
-          '    - batch:\n        exporter:\n          otlp_grpc: {}\n'
-      );
-
-      const body = parseYaml(config.content);
-      assert.strictEqual(
-        body.tracer_provider.processors[0].batch.exporter.otlp_grpc.endpoint,
-        'http://collector:4317'
-      );
-    });
-
-    it('uses a defaulted AgentConfigFile name when no path env var is set', () => {
-      const config = loadAndReport('file_format: "1.0-rc.2"\n');
+    it('uses the default name for an in-memory config without OTEL_CONFIG_FILE', () => {
+      process.env.OTEL_EXPERIMENTAL_CONFIG_FILE = '/unused/legacy.yaml';
+      const config = loadAndReport('file_format: "1.2"\n');
       assert.strictEqual(config.type, 'yaml');
-      assert(config.name.length > 0, 'a defaulted name must be provided');
-    });
-
-    it('names the AgentConfigFile after the file actually loaded', () => {
-      // The distro prefers OTEL_CONFIG_FILE over the deprecated
-      // OTEL_EXPERIMENTAL_CONFIG_FILE; the body must not be attributed to the
-      // fallback path that was never read.
-      process.env.OTEL_CONFIG_FILE = '/stable/loaded.yaml';
-      process.env.OTEL_EXPERIMENTAL_CONFIG_FILE =
-        '/experimental/never-loaded.yaml';
-
-      const config = loadAndReport('file_format: "1.0-rc.2"\n');
-      assert.strictEqual(config.name, '/stable/loaded.yaml');
+      assert.strictEqual(config.name, 'config.yaml');
+      assert.deepEqual(parseYaml(config.content), { otel_config_file: null });
     });
 
     it('reports every exporter when a signal has multiple processors', () => {
       // All active exporters/endpoints for a signal are reported.
       const config = loadAndReport(
-        'file_format: "1.0-rc.2"\ntracer_provider:\n  processors:\n' +
+        'file_format: "1.2"\ntracer_provider:\n  processors:\n' +
           '    - batch:\n        exporter:\n          otlp_http:\n' +
           '            endpoint: http://a:4318/v1/traces\n' +
-          '    - simple:\n        exporter:\n          otlp_grpc:\n' +
-          '            endpoint: http://b:4317\n'
+          '    - simple:\n        exporter:\n          otlp_http:\n' +
+          '            endpoint: http://b:4318/v1/traces\n'
       );
 
       const processors = parseYaml(config.content).tracer_provider.processors;
@@ -701,8 +626,8 @@ distribution:
         'http://a:4318/v1/traces'
       );
       assert.strictEqual(
-        processors[1].simple.exporter.otlp_grpc.endpoint,
-        'http://b:4317'
+        processors[1].simple.exporter.otlp_http.endpoint,
+        'http://b:4318/v1/traces'
       );
     });
 

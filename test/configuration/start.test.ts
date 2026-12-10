@@ -18,6 +18,8 @@ import { strict as assert } from 'assert';
 import { afterEach, beforeEach, describe, it, mock, Mock } from 'node:test';
 
 import { diag, DiagLogLevel } from '@opentelemetry/api';
+import { config } from '@opentelemetry/api-config';
+import { createConfigProvider } from '@opentelemetry/sdk-config';
 import { start, stop } from '../../src';
 import * as logging from '../../src/logging';
 import * as metrics from '../../src/metrics';
@@ -26,11 +28,12 @@ import * as snapshots from '../../src/tracing/snapshots/Snapshots';
 import * as tracing from '../../src/tracing';
 import {
   getLoadedConfigurationString,
+  hasDeclarativeConfig,
   resetConfiguration,
 } from '../../src/configuration';
 import { resetEffectiveState } from '../../src/opamp/effective-state';
 import { cleanEnvironment } from '../utils';
-import { exampleConfigPath } from './utils';
+import { exampleConfigPath, withConfigFile } from './utils';
 import { parse as parseYaml } from 'yaml';
 
 describe('start with file configuration', () => {
@@ -63,64 +66,98 @@ describe('start with file configuration', () => {
 
   afterEach(async () => {
     await stop();
+    resetConfiguration();
+    resetEffectiveState();
   });
 
   describe('signals', () => {
-    it('should start all the signals provided in the config', () => {
+    it('starts the signals configured by OTEL_CONFIG_FILE', () => {
       // Sanity check that file config is used over env vars
+      process.env.OTEL_CONFIG_FILE = exampleConfigPath();
+      process.env.SPLUNK_METRICS_ENABLED = 'false';
+      process.env.SPLUNK_PROFILER_ENABLED = 'false';
+      process.env.SPLUNK_TRACING_ENABLED = 'false';
+      process.env.SPLUNK_AUTOMATIC_LOG_COLLECTION = 'false';
+
+      start();
+
+      assert.deepStrictEqual(signals.tracing?.mock.callCount(), 1);
+      assert.deepStrictEqual(signals.metrics?.mock.callCount(), 1);
+      assert.deepStrictEqual(signals.logging?.mock.callCount(), 1);
+      assert.deepStrictEqual(signals.profiling?.mock.callCount(), 1);
+      assert.deepStrictEqual(signals.snapshots?.mock.callCount(), 1);
+    });
+
+    it('rejects invalid Splunk settings before starting signals', () => {
+      withConfigFile(
+        `file_format: "1.2"
+tracer_provider:
+  processors: [{simple: {exporter: {console: null}}}]
+distribution:
+  splunk:
+    runtime_metrics: {collection_interval: "fast"}
+`,
+        (path) => {
+          process.env.OTEL_CONFIG_FILE = path;
+          assert.throws(
+            () => start(),
+            (error: Error) =>
+              error.message.includes(path) &&
+              error.message.includes(
+                'distribution.splunk.runtime_metrics.collection_interval must be a number'
+              )
+          );
+        }
+      );
+      assert.equal(hasDeclarativeConfig(), false);
+      for (const signal of Object.values(signals))
+        assert.equal(signal.mock.callCount(), 0);
+    });
+
+    it('skips a disabled SDK before installing configuration or starting signals', () => {
+      withConfigFile(
+        `file_format: "1.2"
+disabled: true
+tracer_provider: {processors: [{simple: {exporter: {console: null}}}]}
+`,
+        (path) => {
+          process.env.OTEL_CONFIG_FILE = path;
+          start();
+        }
+      );
+      assert.equal(hasDeclarativeConfig(), false);
+      for (const signal of Object.values(signals))
+        assert.equal(signal.mock.callCount(), 0);
+    });
+
+    it('uses environment configuration when only OTEL_EXPERIMENTAL_CONFIG_FILE points to a file', () => {
       process.env.OTEL_EXPERIMENTAL_CONFIG_FILE = exampleConfigPath();
-      process.env.SPLUNK_METRICS_ENABLED = 'false';
-      process.env.SPLUNK_PROFILER_ENABLED = 'false';
       process.env.SPLUNK_TRACING_ENABLED = 'false';
-      process.env.SPLUNK_AUTOMATIC_LOG_COLLECTION = 'false';
 
       start();
 
-      assert.deepStrictEqual(signals.tracing?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.metrics?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.logging?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.profiling?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.snapshots?.mock.callCount(), 1);
-    });
-
-    it('should load the config file from OTEL_CONFIG_FILE', () => {
-      process.env.OTEL_CONFIG_FILE = exampleConfigPath();
-      process.env.SPLUNK_METRICS_ENABLED = 'false';
-      process.env.SPLUNK_PROFILER_ENABLED = 'false';
-      process.env.SPLUNK_TRACING_ENABLED = 'false';
-      process.env.SPLUNK_AUTOMATIC_LOG_COLLECTION = 'false';
-
-      start();
-
-      assert.deepStrictEqual(signals.tracing?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.metrics?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.logging?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.profiling?.mock.callCount(), 1);
-      assert.deepStrictEqual(signals.snapshots?.mock.callCount(), 1);
-    });
-
-    it('prefers OTEL_CONFIG_FILE over the deprecated OTEL_EXPERIMENTAL_CONFIG_FILE', () => {
-      process.env.OTEL_CONFIG_FILE = exampleConfigPath();
-      process.env.OTEL_EXPERIMENTAL_CONFIG_FILE = '/does/not/exist.yaml';
-      process.env.SPLUNK_METRICS_ENABLED = 'false';
-      process.env.SPLUNK_PROFILER_ENABLED = 'false';
-      process.env.SPLUNK_TRACING_ENABLED = 'false';
-      process.env.SPLUNK_AUTOMATIC_LOG_COLLECTION = 'false';
-
-      start();
-
-      assert.deepStrictEqual(signals.tracing?.mock.callCount(), 1);
+      assert.equal(signals.tracing?.mock.callCount(), 0);
+      const report = getLoadedConfigurationString();
+      assert.equal(report.type, 'env');
+      assert.doesNotMatch(report.content, /OTEL_EXPERIMENTAL_CONFIG_FILE/);
     });
   });
 
-  describe('effective config gating', () => {
-    beforeEach(() => {
-      // Other tests in this suite load declarative config / record effective
-      // state; clear both so this test sees the environment-format report.
-      resetConfiguration();
-      resetEffectiveState();
+  it('preserves an application-owned configuration provider on shutdown', async (t) => {
+    const applicationProvider = createConfigProvider({});
+    assert.ok(config.setGlobalConfigProvider(applicationProvider));
+    t.after(() => config.disable());
+    withConfigFile('file_format: "1.2"', (path) => {
+      process.env.OTEL_CONFIG_FILE = path;
+      start();
     });
 
+    await stop();
+
+    assert.equal(config.getConfigProvider(), applicationProvider);
+  });
+
+  describe('effective config gating', () => {
     function envReport(): Map<string, string> {
       const map = new Map<string, string>();
       for (const line of getLoadedConfigurationString().content.split('\n')) {
@@ -150,13 +187,16 @@ describe('start with file configuration', () => {
       // report must not advertise a trace exporter that is not running. Metrics
       // is enabled so its provider stays in the report, isolating the effect of
       // disabling tracing.
-      process.env.OTEL_EXPERIMENTAL_CONFIG_FILE = exampleConfigPath();
+      process.env.OTEL_CONFIG_FILE = exampleConfigPath();
       process.env.SPLUNK_METRICS_ENABLED = 'true';
 
       start({ tracing: false });
 
       const body = parseYaml(getLoadedConfigurationString().content);
-      assert.strictEqual(signals.tracing?.mock.callCount(), 0);
+      assert.strictEqual(
+        signals.tracing?.mock.calls[0].arguments[1]?.enableTracerProvider,
+        false
+      );
       assert.strictEqual(body.tracer_provider, undefined);
       assert.notStrictEqual(body.meter_provider, undefined);
     });
@@ -174,9 +214,29 @@ describe('start with file configuration', () => {
       mock.reset();
     });
 
+    it('reports a newer minor version once at the configured log level on first startup', () => {
+      diag.disable();
+      const output = mock.method(process.stderr, 'write', () => true);
+      process.env.OTEL_TEST_VERSION = '1.3';
+      withConfigFile(
+        'file_format: "${OTEL_TEST_VERSION}"\nlog_level: ${OTEL_TEST_MISSING_LEVEL:-warn2}',
+        (path) => {
+          process.env.OTEL_CONFIG_FILE = path;
+          start();
+        }
+      );
+      assert.equal(setLoggerSpy.mock.callCount(), 1);
+      assert.equal(setLoggerSpy.mock.calls[0].arguments[1], DiagLogLevel.WARN);
+      const versionWarnings = output.mock.calls.filter(
+        ({ arguments: [message] }) =>
+          String(message).includes('newer minor version')
+      );
+      assert.equal(versionWarnings.length, 1);
+    });
+
     it('uses the defined log level', () => {
       // The example config file pins log_level: warn (overrides the env var below).
-      process.env.OTEL_EXPERIMENTAL_CONFIG_FILE = exampleConfigPath();
+      process.env.OTEL_CONFIG_FILE = exampleConfigPath();
       process.env.OTEL_LOG_LEVEL = 'debug';
       start();
       assert.strictEqual(setLoggerSpy.mock.callCount(), 1);

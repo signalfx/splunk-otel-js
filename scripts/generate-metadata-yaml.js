@@ -10,7 +10,6 @@ const KNOWN_TARGET_LIBRARY_VERSIONS = new Map([
   ['splunk-opentelemetry-instrumentation-elasticsearch', ['>=5 <8']],
   ['splunk-opentelemetry-instrumentation-kafkajs', ['>=0.1.0 <3']],
   ['splunk-opentelemetry-instrumentation-sequelize', ['*']],
-  ['splunk-opentelemetry-instrumentation-typeorm', ['>0.2.28']],
   ['splunk-opentelemetry-instrumentation-neo4j', ['>=4.0.0 <6']],
   ['splunk-opentelemetry-instrumentation-nocode', ['*']],
   ['@opentelemetry/instrumentation-dns', ['*']],
@@ -18,7 +17,7 @@ const KNOWN_TARGET_LIBRARY_VERSIONS = new Map([
   ['@opentelemetry/instrumentation-http', ['*']],
   ['@opentelemetry/instrumentation-grpc', ['1.x']],
   ['@opentelemetry/instrumentation-aws-sdk', ['2.x', '3.x']],
-  ['@opentelemetry/instrumentation-redis', ['^2.6.0', '3.x']],
+  ['@opentelemetry/instrumentation-redis', ['>=2.6.0 <7']],
   ['@opentelemetry/instrumentation-lru-memoizer', ['>=1.3 <3']],
   ['@opentelemetry/instrumentation-socket.io', ['>=2 <5']],
   ['@opentelemetry/instrumentation-undici', ['>=5.12.0']],
@@ -70,6 +69,8 @@ const INSTRUMENTATIONS = [
     target: '@nestjs/core',
   },
   { name: '@opentelemetry/instrumentation-net', target: 'net' },
+  { name: '@opentelemetry/instrumentation-openai', target: 'openai' },
+  { name: '@opentelemetry/instrumentation-oracledb', target: 'oracledb' },
   { name: '@opentelemetry/instrumentation-pg', target: 'pg' },
   { name: '@opentelemetry/instrumentation-pino', target: 'pino' },
   { name: '@opentelemetry/instrumentation-redis', target: 'redis' },
@@ -95,7 +96,7 @@ const INSTRUMENTATIONS = [
     support: 'supported',
   },
   {
-    name: 'splunk-opentelemetry-instrumentation-typeorm',
+    name: '@opentelemetry/instrumentation-typeorm',
     target: 'typeorm',
     support: 'supported',
   },
@@ -170,19 +171,15 @@ const INSTRUMENTATION_ADDITIONAL_DATA = new Map([
         {
           metrics: [
             {
-              metric_name: 'http.server.duration',
+              metric_name: 'http.server.request.duration',
               instrument: 'histogram',
               description: 'Measures the duration of inbound HTTP requests.',
             },
             {
-              metric_name: 'http.client.duration',
+              metric_name: 'http.client.request.duration',
               instrument: 'histogram',
               description: 'Duration of HTTP client requests.',
             },
-            /* Once switched to stable semconv
-        {metric_name: "http.server.request.duration", instrument: "histogram", description: "Measures the duration of inbound HTTP requests."},
-        {metric_name: "http.client.request.duration", instrument: "histogram", description: "Duration of HTTP client requests."},
-        */
           ],
         },
       ],
@@ -286,6 +283,11 @@ function encodeYaml(input, objIndent = 0) {
 
 async function getSupportedVersion(instrumentation) {
   const name = instrumentation.instrumentationName;
+  const modules = instrumentation.getModuleDefinitions?.();
+  const target = INSTRUMENTATIONS.find((entry) => entry.name === name)?.target;
+  if (modules?.length === 1 && modules[0].name === target) {
+    return modules[0].supportedVersions;
+  }
 
   const versions = KNOWN_TARGET_LIBRARY_VERSIONS.get(name);
 
@@ -301,8 +303,11 @@ function isSpace(s) {
 }
 
 async function readMeVersions(instrumentationName) {
-  const path = require.resolve(instrumentationName);
-  const readmePath = join(path, '../../../README.md');
+  const packageJsonPath = await findPackageJson(instrumentationName);
+  if (packageJsonPath === undefined) {
+    throw new Error(`Package root not found for ${instrumentationName}`);
+  }
+  const readmePath = join(dirname(packageJsonPath), 'README.md');
 
   const readMe = (
     await readFile(readmePath, { encoding: 'utf8' })
