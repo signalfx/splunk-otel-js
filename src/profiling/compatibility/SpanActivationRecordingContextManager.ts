@@ -32,24 +32,17 @@ export class SpanActivationRecordingContextManager extends AsyncHooksContextMana
     super();
   }
 
-  protected override _enterContext(context: Context): void {
-    super._enterContext(context);
+  protected override _setContext(context: Context): void {
+    const previous = this.active();
+    if (context === previous) return;
+    super._setContext(context);
     try {
+      if (trace.getSpanContext(previous)) this._recorder.exitContext(previous);
       const span = trace.getSpanContext(context);
       if (span) this._recorder.enterContext(context, span.traceId, span.spanId);
     } catch (error) {
       this._reportRecordingError(error);
     }
-  }
-
-  protected override _exitContext(): Context | undefined {
-    const context = super._exitContext();
-    try {
-      if (context) this._recorder.exitContext(context);
-    } catch (error) {
-      this._reportRecordingError(error);
-    }
-    return context;
   }
 
   private _reportRecordingError(error: unknown) {

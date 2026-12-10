@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { Context, ContextManager } from '@opentelemetry/api';
+import type {
+  Context,
+  ContextManagementToken,
+  ContextManager,
+} from '@opentelemetry/api';
 import { ROOT_CONTEXT } from '@opentelemetry/api';
 import * as asyncHooks from 'async_hooks';
 import { EventEmitter } from 'events';
@@ -30,14 +34,15 @@ const ADD_LISTENER_METHODS = [
 /**
  * Combines the async hooks manager and its binding helpers from
  * @opentelemetry/context-async-hooks 2.11.0. The compatibility sampler
- * overrides the two stack operations to record span activations.
+ * records changes to the active context, including imperative attachments.
  */
 export class AsyncHooksContextManager implements ContextManager {
   private readonly _kOtListeners = Symbol('OtListeners');
   private _wrapped = false;
   private _asyncHook: asyncHooks.AsyncHook;
   private _contexts: Map<number, Context> = new Map();
-  private _stack: Array<Context | undefined> = [];
+  private _stack: Context[] = [];
+  private _activeContext = ROOT_CONTEXT;
 
   constructor() {
     this._asyncHook = asyncHooks.createHook({
@@ -50,7 +55,19 @@ export class AsyncHooksContextManager implements ContextManager {
   }
 
   active(): Context {
-    return this._stack[this._stack.length - 1] ?? ROOT_CONTEXT;
+    return this._activeContext;
+  }
+
+  attach(context: Context): ContextManagementToken & Disposable {
+    const previous = this.active();
+    this._setContext(context);
+    let disposed = false;
+    const dispose = () => {
+      if (disposed) return;
+      this._setContext(previous);
+      disposed = true;
+    };
+    return { dispose, [Symbol.dispose]: dispose };
   }
 
   with<A extends unknown[], F extends (...args: A) => ReturnType<F>>(
@@ -93,6 +110,7 @@ export class AsyncHooksContextManager implements ContextManager {
     this._asyncHook.disable();
     this._contexts.clear();
     this._stack = [];
+    this._setContext(ROOT_CONTEXT);
     return this;
   }
 
@@ -109,8 +127,8 @@ export class AsyncHooksContextManager implements ContextManager {
     // context.
     if (type === 'TIMERWRAP') return;
 
-    const context = this._stack[this._stack.length - 1];
-    if (context !== undefined) {
+    const context = this.active();
+    if (context !== ROOT_CONTEXT) {
       this._contexts.set(uid, context);
     }
   }
@@ -129,10 +147,7 @@ export class AsyncHooksContextManager implements ContextManager {
    * @param uid uid of the async context
    */
   private _before(uid: number) {
-    const context = this._contexts.get(uid);
-    if (context !== undefined) {
-      this._enterContext(context);
-    }
+    this._enterContext(this._contexts.get(uid) ?? ROOT_CONTEXT);
   }
 
   /**
@@ -145,15 +160,17 @@ export class AsyncHooksContextManager implements ContextManager {
   /**
    * Set the given context as active
    */
-  protected _enterContext(context: Context): void {
-    this._stack.push(context);
+  private _enterContext(context: Context): void {
+    this._stack.push(this.active());
+    this._setContext(context);
   }
 
-  /**
-   * Pop and return the context so the profiler can record its exit.
-   */
-  protected _exitContext(): Context | undefined {
-    return this._stack.pop();
+  private _exitContext(): void {
+    this._setContext(this._stack.pop() ?? ROOT_CONTEXT);
+  }
+
+  protected _setContext(context: Context): void {
+    this._activeContext = context;
   }
 
   private _bindFunction<T extends Function>(context: Context, target: T): T {

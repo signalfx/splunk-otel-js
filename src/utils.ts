@@ -247,54 +247,41 @@ export function ensureResourcePath(
   return url;
 }
 
-// Resolves the final OTLP endpoint URL an exporter will actually use, mirroring
-// the precedence applied by the OpenTelemetry SDK exporters so the value can be
-// reported as effective configuration:
-//   explicit endpoint (already resolved by the caller, incl. realm default)
-//   -> OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT (used verbatim)
-//   -> OTEL_EXPORTER_OTLP_ENDPOINT (base; signal path always appended for http)
-//   -> protocol default (http: localhost:4318/<resourcePath>, grpc: localhost:4317)
+export function getOtlpHttpProtocol(signal: 'TRACES' | 'METRICS' | 'LOGS') {
+  const key = `OTEL_EXPORTER_OTLP_${signal}_PROTOCOL` as const;
+  const protocol = getEnvValueByPrecedence(
+    [key, 'OTEL_EXPORTER_OTLP_PROTOCOL'],
+    'http/protobuf'
+  );
+  if (
+    protocol === 'http/protobuf' ||
+    (signal === 'LOGS' && protocol === 'http/json')
+  )
+    return protocol;
+  const supported =
+    signal === 'LOGS' ? 'http/protobuf or http/json' : 'http/protobuf';
+  throw new Error(
+    `Unsupported OTLP ${signal.toLowerCase()} protocol "${protocol}". Use ${supported}.`
+  );
+}
+
+// Report the HTTP endpoint using the same precedence and path handling as the exporter.
 export function resolveOtlpExporterUrl(args: {
   endpoint: string | undefined;
-  protocol: string;
   signalEndpointKey: EnvVarKey;
   resourcePath: string;
 }): string {
-  const { endpoint, protocol, signalEndpointKey, resourcePath } = args;
-  // Anything other than grpc resolves like http/protobuf (the SDK default).
-  const isHttp = protocol !== 'grpc';
+  const { endpoint, signalEndpointKey, resourcePath } = args;
+  if (endpoint !== undefined)
+    return ensureResourcePath(endpoint, resourcePath) ?? endpoint;
 
-  // An explicit endpoint (programmatic option or realm default) is used as the
-  // exporter receives it: for http the signal resource path is appended only
-  // when the URL has no path, matching the factory's ensureResourcePath call.
-  // ensureResourcePath returns undefined for an unparseable URL, in which case
-  // the raw value is reported since that is what the exporter would receive.
-  if (endpoint !== undefined) {
-    return isHttp
-      ? (ensureResourcePath(endpoint, resourcePath) ?? endpoint)
-      : endpoint;
-  }
-
-  // A signal-specific endpoint is used verbatim by the SDK (it must already
-  // include the resource path).
   const signalEndpoint = getNonEmptyEnvVar(signalEndpointKey);
-  if (signalEndpoint !== undefined) {
-    return signalEndpoint;
-  }
+  if (signalEndpoint !== undefined) return signalEndpoint;
 
-  // Unlike a signal-specific endpoint, the SDK appends the signal resource path
-  // to the shared base endpoint unconditionally for http — even when the base
-  // already has a path prefix (e.g. http://host/base -> http://host/base/v1/traces).
-  const baseEndpoint = getNonEmptyEnvVar('OTEL_EXPORTER_OTLP_ENDPOINT');
-  if (baseEndpoint !== undefined) {
-    return isHttp
-      ? `${baseEndpoint.replace(/\/$/, '')}${resourcePath}`
-      : baseEndpoint;
-  }
-
-  return isHttp
-    ? `http://localhost:4318${resourcePath}`
-    : 'http://localhost:4317';
+  // The SDK always appends the signal path to the shared base endpoint.
+  const baseEndpoint =
+    getNonEmptyEnvVar('OTEL_EXPORTER_OTLP_ENDPOINT') ?? 'http://localhost:4318';
+  return `${baseEndpoint.replace(/\/$/, '')}${resourcePath}`;
 }
 
 export function readFileContent(
@@ -378,8 +365,7 @@ export function listEnvVars() {
     {
       name: 'OTEL_EXPORTER_OTLP_TRACES_PROTOCOL',
       property: '',
-      description:
-        'Chooses the trace exporter protocol. Allowed values are grpc and http/protobuf',
+      description: 'The trace exporter supports http/protobuf.',
       default: 'http/protobuf',
       type: 'string',
       category: 'exporter',
@@ -387,8 +373,15 @@ export function listEnvVars() {
     {
       name: 'OTEL_EXPORTER_OTLP_METRICS_PROTOCOL',
       property: 'metrics.metricReaderFactory',
-      description:
-        'Chooses the metric exporter protocol. Allowed values are grpc and http/protobuf',
+      description: 'The metric exporter supports http/protobuf.',
+      default: 'http/protobuf',
+      type: 'string',
+      category: 'exporter',
+    },
+    {
+      name: 'OTEL_EXPORTER_OTLP_LOGS_PROTOCOL',
+      property: '',
+      description: 'The log exporter supports http/protobuf and http/json.',
       default: 'http/protobuf',
       type: 'string',
       category: 'exporter',
@@ -396,7 +389,8 @@ export function listEnvVars() {
     {
       name: 'OTEL_EXPORTER_OTLP_PROTOCOL',
       property: '',
-      description: 'The protocol to use for OTLP exports.',
+      description:
+        'Shared OTLP/HTTP protocol for signal exporters. Each signal-specific setting takes precedence.',
       default: 'http/protobuf',
       type: 'string',
       category: 'exporter',
@@ -503,7 +497,7 @@ export function listEnvVars() {
       name: 'SPLUNK_INSTRUMENTATION_METRICS_ENABLED',
       property: '',
       description:
-        'Emit metrics from instrumentation (for example, http.server.duration)',
+        'Emit metrics from instrumentation (for example, http.server.request.duration)',
       default: 'false',
       type: 'boolean',
       category: 'instrumentation',

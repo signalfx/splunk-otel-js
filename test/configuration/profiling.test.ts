@@ -31,14 +31,13 @@
  */
 import { _setDefaultOptions } from '../../src/profiling';
 import {
-  loadConfiguration,
   resetConfiguration,
   setGlobalConfiguration,
 } from '../../src/configuration';
 import { parseOptionsAndConfigureInstrumentations } from '../../src/instrumentations';
 import { strict as assert } from 'assert';
 import { afterEach, describe, it } from 'node:test';
-import { loadAndSetExampleConfig } from './utils';
+import { loadAndSetExampleConfig, parseConfigYaml } from './utils';
 
 describe('profiling via config file', () => {
   afterEach(resetConfiguration);
@@ -52,7 +51,10 @@ describe('profiling via config file', () => {
       'test_value'
     );
     assert.deepStrictEqual(profilingOptions.serviceName, 'test_service');
-    assert.deepStrictEqual(profilingOptions.endpoint, 'collector:4318/v1/logs');
+    assert.deepStrictEqual(
+      profilingOptions.endpoint,
+      'http://collector:4318/v1/logs'
+    );
 
     assert.deepStrictEqual(profilingOptions.memoryProfilingEnabled, true);
     assert.deepStrictEqual(profilingOptions.callstackInterval, 5);
@@ -77,7 +79,7 @@ describe('profiling via config file', () => {
     );
 
     setGlobalConfiguration(
-      loadConfiguration(`
+      parseConfigYaml(`
 file_format: '1.0'
 distribution:
   splunk:

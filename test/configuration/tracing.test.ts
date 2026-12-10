@@ -37,6 +37,7 @@ import { loadAndSetExampleConfig } from './utils';
 import { startTracing } from '../../src/tracing';
 import * as otel from '@opentelemetry/api';
 import { SplunkBatchSpanProcessor } from '../../src/tracing/SplunkBatchSpanProcessor';
+import { SplunkSimpleSpanProcessor } from '../../src/tracing/SplunkSimpleSpanProcessor';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { OTLPTraceExporter as GrpcOTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
 import {
@@ -44,7 +45,6 @@ import {
   AlwaysOnSampler,
   ConsoleSpanExporter,
   ParentBasedSampler,
-  SimpleSpanProcessor,
   TraceIdRatioBasedSampler,
 } from '@opentelemetry/sdk-trace';
 import {
@@ -195,7 +195,7 @@ describe('tracing via config file', () => {
     }
 
     {
-      assert.ok(p3 instanceof SimpleSpanProcessor);
+      assert.ok(p3 instanceof SplunkSimpleSpanProcessor);
       const exporter = p3['_exporter'];
       assert.ok(exporter instanceof ConsoleSpanExporter);
     }

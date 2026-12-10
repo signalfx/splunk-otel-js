@@ -51,7 +51,6 @@
     "compile": "tsc --build",
     "compile:workspaces": "npm run --ws compile --",
     "compile:all": "npm run compile && npm run compile:workspaces",
-    "compile:jsonschema-to-typescript": "npm run -w @splunk/jsonschema-to-typescript compile",
     "gen-metadata": "node scripts/generate-metadata-yaml.js",
     "package:cloudfoundry": "node scripts/package-cloudfoundry.mjs",
     "test:cloudfoundry": "node --test test/cloudfoundry/*.test.mjs",
@@ -66,7 +65,6 @@
     "test:only": "node ./test/runner.js --test-only",
     "prebuild:current": "node scripts/prebuild-current.js",
     "prebuild:os": "node scripts/prebuild-os.js",
-    "gen:config-types": "npm run compile:jsonschema-to-typescript && node packages/jsonschema-to-typescript/build/generate.js schema/opentelemetry_configuration.json src/configuration/schema.ts && npm run lint:fix",
     "profile:proto": "pbjs -t static-module -w commonjs -o src/profiling/proto/profile.js protos/pprof/profile.proto",
     "profile:proto-types": "pbts -o src/profiling/proto/profile.d.js src/profiling/proto/profile.js",
     "opamp:proto": "pbjs -t static-module -w commonjs -o src/opamp/proto/opamp.js protos/opamp/opamp.proto",
@@ -77,16 +75,14 @@
     "watch": "tsc --build --watch"
   },
   "dependencies": {
-    "@grpc/grpc-js": "^1.14.6",
-    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/api": "~1.10.0",
+    "@opentelemetry/api-config": "0.302.0",
     "@opentelemetry/context-async-hooks": "3.1.2",
     "@opentelemetry/core": "3.1.2",
     "@opentelemetry/exporter-logs-otlp-http": "0.302.0",
     "@opentelemetry/exporter-logs-otlp-proto": "0.302.0",
-    "@opentelemetry/exporter-metrics-otlp-grpc": "0.302.0",
     "@opentelemetry/exporter-metrics-otlp-http": "0.302.0",
     "@opentelemetry/exporter-metrics-otlp-proto": "0.302.0",
-    "@opentelemetry/exporter-trace-otlp-grpc": "0.302.0",
     "@opentelemetry/exporter-trace-otlp-proto": "0.302.0",
     "@opentelemetry/instrumentation": "0.302.0",
     "@opentelemetry/instrumentation-amqplib": "0.73.1",
@@ -126,11 +122,13 @@
     "@opentelemetry/instrumentation-undici": "0.36.1",
     "@opentelemetry/instrumentation-winston": "0.71.1",
     "@opentelemetry/otlp-exporter-base": "0.302.0",
+    "@opentelemetry/otlp-transformer": "0.302.0",
     "@opentelemetry/propagator-aws-xray": "3.0.0",
     "@opentelemetry/propagator-b3": "3.1.2",
     "@opentelemetry/resource-detector-container": "0.9.3",
     "@opentelemetry/resources": "3.1.2",
     "@opentelemetry/sampler-composite": "0.302.0",
+    "@opentelemetry/sdk-config": "0.302.0",
     "@opentelemetry/sdk-logs": "3.1.2",
     "@opentelemetry/sdk-metrics": "3.1.2",
     "@opentelemetry/sdk-trace": "3.1.2",
@@ -167,7 +165,7 @@
     "winston": "3.10.0"
   },
   "peerDependencies": {
-    "@opentelemetry/api": "^1.10.0"
+    "@opentelemetry/api": "~1.10.0"
   },
   "engines": {
     "node": ">=22.15.0"
