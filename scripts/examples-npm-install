@@ -1,24 +1,28 @@
 #!/usr/bin/env sh
 
-PKG=$1
-echo "Installing in all examples: $PKG"
+set -eu
 
-for d in ./examples/*/ ; do
-  if [ -f "$d/package.json" ]; then
-    echo "$d"
-    (
-      cd "$d";
-      npm install $PKG
-    )
-  fi
-done
+distro=${1:-}
+plugin=${2:-}
+if [ -n "$distro" ]; then
+  api_version=$(node -p "require('./package.json').dependencies['@opentelemetry/api']")
+  express_version=$(node -p "require('./package.json').dependencies['@opentelemetry/instrumentation-express']")
+fi
 
-for d in ./examples/esbuild/*/ ; do
-  if [ -f "$d/package.json" ]; then
-    echo "$d"
-    (
-      cd "$d";
-      npm install "$PKG"
-    )
-  fi
+for example in ./examples/* ./examples/esbuild/*; do
+  [ -f "$example/package.json" ] || continue
+  (
+    cd "$example"
+    set --
+    if [ -n "$distro" ]; then
+      set -- "$distro" "@opentelemetry/api@$api_version"
+      case "$example" in
+        ./examples/esbuild/*)
+          set -- "$@" "@opentelemetry/instrumentation-express@$express_version"
+          if [ -n "$plugin" ]; then set -- "$@" "$plugin"; fi
+          ;;
+      esac
+    fi
+    npm install "$@"
+  )
 done

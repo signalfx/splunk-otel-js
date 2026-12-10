@@ -17,7 +17,7 @@
 import { strict as assert } from 'assert';
 import { beforeEach, describe, it } from 'node:test';
 import { cleanEnvironment } from '../utils';
-import { loadAndSetExampleConfig } from './utils';
+import { loadAndSetExampleConfig, parseConfigYaml } from './utils';
 import {
   configGetResource,
   setGlobalConfiguration,
@@ -49,7 +49,7 @@ describe('resource configuration', () => {
   });
 
   it('returns empty resource when no resource is set', () => {
-    setGlobalConfiguration({ file_format: '' });
+    setGlobalConfiguration({ file_format: '1.2' });
 
     const resource = configGetResource();
 
@@ -58,11 +58,40 @@ describe('resource configuration', () => {
 
   it('uses attribute_list when no resource is given', () => {
     setGlobalConfiguration({
-      file_format: '',
+      file_format: '1.2',
       resource: { attributes_list: 'a=1,b=2' },
     });
     const resource = configGetResource();
 
     assert.deepStrictEqual(resource.attributes, { a: '1', b: '2' });
+  });
+
+  it('ignores null entries before merging and validates declared attribute types', () => {
+    setGlobalConfiguration(
+      parseConfigYaml(`file_format: "1.2"
+resource:
+  attributes_list: from.list=kept
+  attributes:
+    - {name: from.list, value: null}
+    - {name: count, type: int_array, value: [1, 2]}
+`)
+    );
+    assert.deepEqual(configGetResource().attributes, {
+      'from.list': 'kept',
+      count: [1, 2],
+    });
+    for (const attr of [
+      'value: true',
+      'type: int, value: 1.5',
+      'type: string_array, value: abc',
+    ]) {
+      assert.throws(
+        () =>
+          parseConfigYaml(
+            `file_format: "1.2"\nresource: {attributes: [{name: attr, ${attr}}]}`
+          ),
+        /resource\/attributes\/0\/value/
+      );
+    }
   });
 });

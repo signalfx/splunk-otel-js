@@ -4,6 +4,8 @@
 
 # Advanced Configuration
 
+Call `start()` once at application startup. When stopping telemetry explicitly, use `await stop()` so pending exports can finish.
+
 To configure the Splunk Distribution of OpenTelemetry JS, you can use a combination of environment variables and arguments passed to the `start()` function:
 
 - Environment variables
@@ -151,6 +153,10 @@ The following config options can be set by passing them as tracing arguments to 
 | `SPLUNK_RUNTIME_METRICS_ENABLED`<br>`metrics.runtimeMetricsEnabled` | `true`                 | Experimental | Enable collecting and exporting of runtime metrics.
 | `SPLUNK_RUNTIME_METRICS_COLLECTION_INTERVAL`<br>`metrics.runtimeMetricsCollectionIntervalMillis`  | `5000`                 | Experimental | The interval, in milliseconds, during which GC and event loop statistics are collected. After the collection is done, the values become available to the metric exporter.
 | `SPLUNK_DEBUG_METRICS_ENABLED`<br>`metrics.debugMetricsEnabled` | `false`                 | Experimental | Enable collection of various internal metrics (e.g. the profiler's internal performance). Only useful when troubleshooting issues and should not be switched on otherwise.
+
+### Logs
+
+The OTLP log exporter reads `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` first, then `OTEL_EXPORTER_OTLP_PROTOCOL`, and defaults to `http/protobuf`. To keep the JSON encoding used in 4.x, set `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json`.
 
 ### Profiling
 

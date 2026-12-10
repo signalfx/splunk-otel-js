@@ -24,9 +24,11 @@ import {
 import { start, stop } from '../../src';
 import { cleanEnvironment } from '../utils';
 
-test('start() applies the general attribute count limit to exported spans', async (t) => {
+test('start() applies general and per-event/link attribute limits to exported spans', async (t) => {
   cleanEnvironment();
   process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = '7';
+  process.env.OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT = '1';
+  process.env.OTEL_LINK_ATTRIBUTE_COUNT_LIMIT = '1';
 
   const exporter = new InMemorySpanExporter();
   const processor = new SimpleSpanProcessor({ exporter });
@@ -44,6 +46,11 @@ test('start() applies the general attribute count limit to exported spans', asyn
   for (let i = 1; i <= 8; i++) {
     span.setAttribute(`attribute${i}`, i);
   }
+  span.addEvent('event', { first: 'keep', second: 'drop' });
+  span.addLink({
+    context: span.spanContext(),
+    attributes: { first: { nested: [1, 'two'] }, second: 'drop' },
+  });
   span.end();
   await processor.forceFlush();
 
@@ -51,4 +58,8 @@ test('start() applies the general attribute count limit to exported spans', asyn
   assert.equal(spans.length, 1);
   assert.equal(Object.keys(spans[0].attributes).length, 7);
   assert.equal(spans[0].droppedAttributesCount, 1);
+  assert.deepEqual(spans[0].events[0].attributes, { first: 'keep' });
+  assert.deepEqual(spans[0].links[0].attributes, {
+    first: { nested: [1, 'two'] },
+  });
 });

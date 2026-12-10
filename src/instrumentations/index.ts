@@ -21,6 +21,7 @@ import type { MetricsOptions, StartMetricsOptions } from '../metrics';
 import type { ProfilingOptions, StartProfilingOptions } from '../profiling';
 import type { OpAMPOptions, StartOpAMPOptions } from '../opamp';
 import type { Options as StartOptions } from '../start';
+import { createNoopMeter, metrics } from '@opentelemetry/api';
 import type { Instrumentation } from '@opentelemetry/instrumentation';
 import { W3CTraceContextPropagator } from '@opentelemetry/core';
 
@@ -325,6 +326,18 @@ export function getInstrumentations(
   }
 
   return instrumentations;
+}
+
+export function getInstrumentationMeterProvider() {
+  if (getConfigBoolean('SPLUNK_INSTRUMENTATION_METRICS_ENABLED', false))
+    return metrics.getMeterProvider();
+
+  const meter = createNoopMeter();
+  return {
+    getMeter: () => meter,
+    // The AWS Lambda instrumentation expects its meter provider to implement forceFlush.
+    forceFlush: () => Promise.resolve(),
+  };
 }
 
 export function configureInstrumentations(options: Options) {

@@ -16,73 +16,41 @@
 import { test } from 'node:test';
 import { strict as assert } from 'assert';
 
-import { envSubstitute } from '../../src/configuration/substitute';
+import { parseConfigYaml } from './utils';
 
-// Example env from https://opentelemetry.io/docs/specs/otel/configuration/data-model/#environment-variable-substitution
-const envValues = {
-  STRING_VALUE: 'value',
-  BOOL_VALUE: 'true',
-  INT_VALUE: '1',
-  FLOAT_VALUE: '1.1',
-  HEX_VALUE: '0xdeadbeef',
-  INVALID_MAP_VALUE: 'value\nkey:value',
-  REPLACE_ME: '${DO_NOT_REPLACE_ME}',
-  VALUE_WITH_ESCAPE: 'value$$',
-};
-
-const environ = (key: string): string | undefined => {
-  return envValues[key];
-};
-
-test('otel yaml env var substitution', () => {
-  assert.deepStrictEqual(envSubstitute('', environ), '');
-  assert.deepStrictEqual(
-    envSubstitute('bla bla bla 123', environ),
-    'bla bla bla 123'
+// Escaped dollars and substituted values must never start another expansion.
+test('file configuration expands environment references once', () => {
+  const cases = [
+    ['', ''],
+    ['bla bla bla 123', 'bla bla bla 123'],
+    ['${OTEL_TEST_STRING}', 'value'],
+    ['${env:OTEL_TEST_STRING}', 'value'],
+    ['${OTEL_TEST_MISSING}', ''],
+    ['${OTEL_TEST_MISSING:-fallback}', 'fallback'],
+    ['$${OTEL_TEST_STRING:-fallback}', '${OTEL_TEST_STRING:-fallback}'],
+    ['$${OTEL_TEST_STRING:-${OTEL_TEST_STRING}}', '${OTEL_TEST_STRING:-value}'],
+    [
+      '${OTEL_TEST_MISSING:-$${OTEL_TEST_MISSING}}',
+      '${OTEL_TEST_MISSING:-${OTEL_TEST_MISSING}}',
+    ],
+    ['${OTEL_TEST_MISSING:-${OTEL_TEST_STRING}}', '${OTEL_TEST_STRING}'],
+    ['${OTEL_TEST_ESCAPED}', 'value$$'],
+    ['$${OTEL_TEST_STRING}', '${OTEL_TEST_STRING}'],
+    ['$$${OTEL_TEST_STRING}', '$value'],
+    ['$$$${OTEL_TEST_STRING}', '$${OTEL_TEST_STRING}'],
+    ['foo ${OTEL_TEST_STRING} ${OTEL_TEST_FLOAT}', 'foo value 1.1'],
+    ['a $$ b', 'a $ b'],
+    ['a $ b', 'a $ b'],
+  ];
+  process.env.OTEL_TEST_STRING = 'value';
+  process.env.OTEL_TEST_FLOAT = '1.1';
+  process.env.OTEL_TEST_ESCAPED = 'value$$';
+  delete process.env.OTEL_TEST_MISSING;
+  const config = parseConfigYaml(
+    'file_format: "1.2"\ndistribution:\n  example:\n    values: ' +
+      JSON.stringify(cases.map(([template]) => template))
   );
-  assert.deepStrictEqual(envSubstitute('${STRING_VALUE}', environ), 'value');
-  assert.deepStrictEqual(
-    envSubstitute('${env:STRING_VALUE}', environ),
-    'value'
-  );
-  assert.deepStrictEqual(envSubstitute('${UNDEFINED_KEY}', environ), '');
-  assert.deepStrictEqual(
-    envSubstitute('${UNDEFINED_KEY:-fallback}', environ),
-    'fallback'
-  );
-  assert.deepStrictEqual(
-    envSubstitute('$${STRING_VALUE:-fallback}', environ),
-    '${STRING_VALUE:-fallback}'
-  );
-  assert.deepStrictEqual(
-    envSubstitute('$${STRING_VALUE:-${STRING_VALUE}}', environ),
-    '${STRING_VALUE:-value}'
-  );
-  assert.deepStrictEqual(
-    envSubstitute('${UNDEFINED_KEY:-$${UNDEFINED_KEY}}', environ),
-    '$${UNDEFINED_KEY}'
-  );
-  assert.deepStrictEqual(
-    envSubstitute('${UNDEFINED_KEY:-${STRING_VALUE}}', environ),
-    '${STRING_VALUE}'
-  );
-  assert.deepStrictEqual(
-    envSubstitute('${VALUE_WITH_ESCAPE}', environ),
-    'value$$'
-  );
-  assert.deepStrictEqual(
-    envSubstitute('$${STRING_VALUE}', environ),
-    '${STRING_VALUE}'
-  );
-  assert.deepStrictEqual(envSubstitute('$$${STRING_VALUE}', environ), '$value');
-  assert.deepStrictEqual(
-    envSubstitute('$$$${STRING_VALUE}', environ),
-    '$${STRING_VALUE}'
-  );
-  assert.deepStrictEqual(
-    envSubstitute('foo ${STRING_VALUE} ${FLOAT_VALUE}', environ),
-    'foo value 1.1'
-  );
-  assert.deepStrictEqual(envSubstitute('a $$ b', environ), 'a $ b');
-  assert.deepStrictEqual(envSubstitute('a $ b', environ), 'a $ b');
+  assert.deepEqual(config.distribution?.example, {
+    values: cases.map(([, expected]) => expected),
+  });
 });

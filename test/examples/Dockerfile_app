@@ -14,27 +14,26 @@ COPY --chown=node:node [ \
 	"./" \
 ]
 COPY --chown=node:node ["./scripts/examples-npm-install", "./scripts/examples-npm-install"]
+COPY --chown=node:node ["./packages/otel-esbuild-plugin/package.json", "./packages/otel-esbuild-plugin/package.json"]
 COPY --chown=node:node ["./src/native_ext", "./src/native_ext"]
 RUN npm install --omit peer
 
 COPY --chown=node:node ./ .
 
+# The compose working directory selects the example to start.
+CMD ["npm", "run", "start"]
 
 # Install deps for examples
 FROM base AS published
 
 RUN ./scripts/examples-npm-install
 
-## Project root doesn't have start script defined
-## Working dir(-w) must be provided to one of the example dirs
-CMD ["npm", "run", "start"]
-
-
 # Compile the package and use it in examples
-FROM published AS compiled
+FROM base AS compiled
 
 # use a single prebuild for tests so we don't have to compile it each install
 RUN npm run prebuild:current
-RUN npm run compile
-RUN mv `npm pack` /tmp/splunk-otel.tgz
-RUN ./scripts/examples-npm-install /tmp/splunk-otel.tgz
+RUN npm run compile:all
+RUN mv "$(npm pack --silent)" /tmp/splunk-otel.tgz
+RUN mv "$(npm pack --workspace @splunk/otel-esbuild-plugin-node --silent)" /tmp/splunk-esbuild-plugin.tgz
+RUN ./scripts/examples-npm-install /tmp/splunk-otel.tgz /tmp/splunk-esbuild-plugin.tgz

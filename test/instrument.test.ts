@@ -18,6 +18,8 @@ import { strict as assert } from 'assert';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import * as tracing from '../src/tracing';
 import { stop } from '../src';
+import { hasDeclarativeConfig, resetConfiguration } from '../src/configuration';
+import { withConfigFile } from './configuration/utils';
 import { cleanEnvironment } from './utils';
 
 describe('instrumentation', () => {
@@ -30,9 +32,8 @@ describe('instrumentation', () => {
   });
 
   afterEach(async () => {
-    // start() now always registers a ProfilingController, so the double-start
-    // guard trips on the next require unless we tear the run down between cases.
     await stop();
+    resetConfiguration();
     startTracingMock.mock.restore();
   });
 
@@ -50,6 +51,37 @@ describe('instrumentation', () => {
   it('does not call startTracing when SPLUNK_AUTOINSTRUMENT_PACKAGE_NAMES does not contain a matching package name', () => {
     process.env.SPLUNK_AUTOINSTRUMENT_PACKAGE_NAMES = 'foo,@splunk/zotel';
     require('../src/instrument');
+    assert.equal(startTracingMock.mock.callCount(), 0);
+  });
+
+  it('uses the package filter in the file when auto-instrumentation starts', () => {
+    process.env.SPLUNK_AUTOINSTRUMENT_PACKAGE_NAMES = 'unrelated-package';
+    withConfigFile(
+      `file_format: "1.2"
+tracer_provider: {processors: [{simple: {exporter: {console: null}}}]}
+distribution: {splunk: {package_name_filter: ["@splunk/otel"]}}
+`,
+      (path) => {
+        process.env.OTEL_CONFIG_FILE = path;
+        require('../src/instrument');
+      }
+    );
+    assert.equal(startTracingMock.mock.callCount(), 1);
+  });
+
+  it('skips packages excluded by the file before installing configuration', () => {
+    process.env.SPLUNK_AUTOINSTRUMENT_PACKAGE_NAMES = '@splunk/otel';
+    withConfigFile(
+      `file_format: "1.2"
+tracer_provider: {processors: [{simple: {exporter: {console: null}}}]}
+distribution: {splunk: {package_name_filter: []}}
+`,
+      (path) => {
+        process.env.OTEL_CONFIG_FILE = path;
+        require('../src/instrument');
+      }
+    );
+    assert.equal(hasDeclarativeConfig(), false);
     assert.equal(startTracingMock.mock.callCount(), 0);
   });
 });

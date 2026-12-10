@@ -16,6 +16,8 @@
 
 import {
   AggregationTemporality,
+  type AggregationTemporalitySelector,
+  type AggregationSelector,
   DataPointType,
   Histogram,
   MetricDescriptor,
@@ -75,6 +77,8 @@ function logScopeMetrics(scopeMetrics: ScopeMetrics, index: number) {
       ) {
         const value = dp.value as number;
         console.log(`Value: ${value.toFixed(6)}`);
+      } else if (dataPointType === DataPointType.EXPONENTIAL_HISTOGRAM) {
+        console.dir(dp.value);
       } else {
         const value = dp.value as Histogram;
         const { buckets } = value;
@@ -103,14 +107,20 @@ function logScopeMetrics(scopeMetrics: ScopeMetrics, index: number) {
 
 export interface ConsoleMetricExporterOptions {
   temporalityPreference?: AggregationTemporality;
+  temporalitySelector?: AggregationTemporalitySelector;
+  aggregationSelector?: AggregationSelector;
 }
 
 export class ConsoleMetricExporter implements PushMetricExporter {
-  private _aggregationTemporality: AggregationTemporality;
+  private _temporalitySelector: AggregationTemporalitySelector;
+  readonly selectAggregation?: AggregationSelector;
 
   constructor(options: ConsoleMetricExporterOptions = {}) {
-    this._aggregationTemporality =
-      options.temporalityPreference ?? AggregationTemporality.CUMULATIVE;
+    this._temporalitySelector =
+      options.temporalitySelector ??
+      (() =>
+        options.temporalityPreference ?? AggregationTemporality.CUMULATIVE);
+    this.selectAggregation = options.aggregationSelector;
   }
 
   export(
@@ -130,9 +140,9 @@ export class ConsoleMetricExporter implements PushMetricExporter {
   }
 
   selectAggregationTemporality(
-    _instrumentType: InstrumentType
+    instrumentType: InstrumentType
   ): AggregationTemporality {
-    return this._aggregationTemporality;
+    return this._temporalitySelector(instrumentType);
   }
 
   async forceFlush() {}

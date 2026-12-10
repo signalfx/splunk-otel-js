@@ -19,16 +19,16 @@ import { strict as assert } from 'assert';
 import {
   context,
   diag,
+  type MeterProvider,
   propagation,
-  ProxyTracerProvider,
   trace,
-  TracerProvider,
+  type TracerProvider,
 } from '@opentelemetry/api';
-import { TracerProvider as SdkTracerProvider } from '@opentelemetry/sdk-trace';
 import {
-  Instrumentation,
-  registerInstrumentations,
-} from '@opentelemetry/instrumentation';
+  TracerProvider as SdkTracerProvider,
+  type SpanProcessor,
+} from '@opentelemetry/sdk-trace';
+import { registerInstrumentations } from '@opentelemetry/instrumentation';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import type { StartTracingOptions, TracingOptions } from './types';
 import { isProfilingContextManagerSet } from '../profiling';
@@ -47,58 +47,64 @@ import { getConfigNumber } from '../configuration';
 
 export type { StartTracingOptions, TracingOptions };
 
-/**
- * We disallow calling `startTracing` twice because:
- * 1. This is very rarely the user intention;
- * 2. Causes unexpected applied configuration to OTel libs;
- * 3. There's no way to reliably clean up before applying new configuration.
- */
-let isStarted = false;
+// Instrumentation hooks can outlive shutdown, so the tracer provider starts once.
+let tracerProviderStarted = false;
 let tracingContextManagerEnabled = false;
-let _instrumentations: Instrumentation[] = [];
-
+let ownsPropagator = false;
+let sdkProvider: SdkTracerProvider | undefined;
+let registeredProvider: TracerProvider | undefined;
 let unregisterInstrumentations: (() => void) | null = null;
 
 export function isTracingContextManagerEnabled(): boolean {
   return tracingContextManagerEnabled;
 }
 
-export function getLoadedInstrumentations() {
-  return _instrumentations;
-}
-
-function setLoadedInstrumentations(
-  instrumentations: (Instrumentation | Instrumentation[])[]
+function createTracerProvider(
+  options: TracingOptions,
+  snapshotProcessor?: SpanProcessor
 ) {
-  _instrumentations = [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function storeInstrumentation(instrumentation: any) {
-    if (typeof instrumentation['setMeterProvider'] === 'function') {
-      _instrumentations.push(instrumentation);
-    }
-  }
+  const configuredProcessors =
+    options.tracerConfig.spanProcessors ??
+    options.spanProcessorFactory(options);
+  const spanProcessors = Array.isArray(configuredProcessors)
+    ? [...configuredProcessors]
+    : [configuredProcessors];
 
-  for (const option of instrumentations) {
-    if (Array.isArray(option)) {
-      for (const instrumentation of option) {
-        storeInstrumentation(instrumentation);
-      }
-    } else {
-      storeInstrumentation(option);
-    }
-  }
+  if (snapshotProcessor) spanProcessors.push(snapshotProcessor);
+  return new SdkTracerProvider({
+    ...options.tracerConfig,
+    spanProcessors,
+  });
 }
 
-export function startTracing(options: TracingOptions): boolean {
-  assert(!isStarted, 'Splunk APM already started');
-  isStarted = true;
+interface TracingSetupOptions {
+  enableTracerProvider?: boolean;
+  enableInstrumentations?: boolean;
+  meterProvider?: MeterProvider;
+}
+
+export function startTracing(
+  options: TracingOptions,
+  {
+    enableTracerProvider = true,
+    enableInstrumentations = true,
+    meterProvider,
+  }: TracingSetupOptions = {}
+): boolean {
+  if (enableTracerProvider)
+    assert(!tracerProviderStarted, 'Splunk APM already started');
 
   let propagator = options.propagatorFactory(options);
-
-  // Install the snapshot propagator whenever a snapshot profiler is registered,
-  // even an inactive one pre-registered for remote config: trace selection must
-  // happen at span creation so callgraphs can be toggled on later.
-  if (snapshotSpanProcessor() !== undefined) {
+  const snapshotProcessor = enableTracerProvider
+    ? snapshotSpanProcessor()
+    : undefined;
+  if (enableTracerProvider) {
+    sdkProvider = createTracerProvider(options, snapshotProcessor);
+    tracerProviderStarted = true;
+  }
+  // A registered snapshot processor needs its propagator even while awaiting
+  // activation through remote configuration.
+  if (snapshotProcessor !== undefined) {
     const snapshotPropagator = new SnapshotPropagator(
       getConfigNumber(
         [
@@ -118,41 +124,28 @@ export function startTracing(options: TracingOptions): boolean {
       propagators: [propagator, snapshotPropagator],
     });
   }
-  propagation.setGlobalPropagator(propagator);
+  ownsPropagator = propagation.setGlobalPropagator(propagator);
 
   // OpenTelemetry would log an error diagnostic when attempting to overwrite a global.
   // Once profiling has set its context manager, we should not attempt to overwrite it.
-  if (!isProfilingContextManagerSet()) {
+  if (sdkProvider && !isProfilingContextManagerSet()) {
     tracingContextManagerEnabled = context.setGlobalContextManager(
       new AsyncLocalStorageContextManager()
     );
   }
 
-  let spanProcessors = options.spanProcessorFactory(options);
-  if (!Array.isArray(spanProcessors)) {
-    spanProcessors = [spanProcessors];
+  if (enableInstrumentations) {
+    unregisterInstrumentations = registerInstrumentations({
+      instrumentations: options.instrumentations,
+      tracerProvider: sdkProvider,
+      meterProvider,
+    });
   }
-
-  const processor = snapshotSpanProcessor();
-  if (processor !== undefined) {
-    spanProcessors.push(processor);
-  }
-
-  const provider = new SdkTracerProvider({
-    spanProcessors,
-    ...options.tracerConfig,
-  });
-
-  // instrumentations
-  unregisterInstrumentations = registerInstrumentations({
-    tracerProvider: provider,
-    instrumentations: options.instrumentations,
-  });
-
-  setLoadedInstrumentations(options.instrumentations);
 
   // register global provider
-  trace.setGlobalTracerProvider(provider);
+  if (sdkProvider && trace.setGlobalTracerProvider(sdkProvider)) {
+    registeredProvider = trace.getTracerProvider();
+  }
 
   return true;
 }
@@ -166,48 +159,23 @@ export async function stopTracing() {
   unregisterInstrumentations = null;
   unregisterSnapshotPropagator();
 
-  const shutdownPromise = shutdownGlobalTracerProvider();
+  const shutdownPromise = sdkProvider?.shutdown().catch((error) => {
+    diag.warn('OpenTelemetry: error shutting down tracer provider', error);
+  });
+  sdkProvider = undefined;
 
-  propagation.disable();
+  if (ownsPropagator) {
+    propagation.disable();
+    ownsPropagator = false;
+  }
   if (tracingContextManagerEnabled) {
     context.disable();
     tracingContextManagerEnabled = false;
   }
-  trace.disable();
+  if (trace.getTracerProvider() === registeredProvider) {
+    trace.disable();
+  }
+  registeredProvider = undefined;
 
   return shutdownPromise;
-}
-
-interface ShutDownableTracerProvider extends TracerProvider {
-  shutdown: () => Promise<void>;
-}
-
-function isShutDownable(
-  tracerProvider: TracerProvider
-): tracerProvider is ShutDownableTracerProvider {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return typeof (tracerProvider as any).shutdown === 'function';
-}
-
-async function shutdownGlobalTracerProvider() {
-  // `shutdown` is not in the interface of TracerProvider - not always implemented
-  // Global TracerProvider isn't actually the set TracerProvider, but a proxy
-  const globalProvider = trace.getTracerProvider();
-  let reportedConstructor = globalProvider?.constructor;
-
-  if (globalProvider instanceof ProxyTracerProvider) {
-    const delegate = globalProvider.getDelegate();
-    reportedConstructor = delegate?.constructor;
-
-    if (isShutDownable(delegate)) {
-      return delegate.shutdown().catch((e) => {
-        diag.warn('OpenTelemetry: error shutting down tracer provider', e);
-      });
-    }
-  }
-  diag.warn(
-    `Enabled TracerProvider(${
-      reportedConstructor?.name ?? reportedConstructor
-    }) does not implement shutdown()`
-  );
 }

@@ -16,7 +16,6 @@
 
 import * as api from '@opentelemetry/api';
 import { W3CBaggagePropagator } from '@opentelemetry/core';
-import { OTLPTraceExporter as OTLPGrpcTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { InstrumentationBase } from '@opentelemetry/instrumentation';
 import {
@@ -276,6 +275,34 @@ describe('options', () => {
   });
 
   describe('span limits', () => {
+    it('falls back from invalid limits and honors an explicit zero', () => {
+      process.env.OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT = '3xyz';
+      process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = '7';
+      process.env.OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT = '0';
+      process.env.OTEL_LINK_ATTRIBUTE_COUNT_LIMIT = '1.5';
+      process.env.OTEL_SPAN_EVENT_COUNT_LIMIT = '-1';
+      const limits = _setDefaultOptions().tracerConfig.spanLimits;
+      assert.equal(limits?.attributeCountLimit, 7);
+      assert.equal(limits?.attributePerEventCountLimit, 0);
+      assert.equal(limits?.attributePerLinkCountLimit, 128);
+      assert.equal(limits?.eventCountLimit, 128);
+    });
+
+    it('uses general and default limits for null file settings', (t) => {
+      setGlobalConfiguration({
+        file_format: '1.2',
+        attribute_limits: { attribute_count_limit: 9 },
+        tracer_provider: {
+          limits: { attribute_count_limit: null, event_count_limit: null },
+          processors: [],
+        },
+      });
+      t.after(resetConfiguration);
+      const { spanLimits } = _setDefaultOptions().tracerConfig;
+      assert.equal(spanLimits?.attributeCountLimit, 9);
+      assert.equal(spanLimits?.eventCountLimit, 128);
+    });
+
     it('uses the general attribute count limit when the span limit is unset', () => {
       process.env.OTEL_ATTRIBUTE_COUNT_LIMIT = '7';
 
@@ -353,7 +380,7 @@ describe('options', () => {
     process.env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE = '21';
     process.env.OTEL_BSP_SCHEDULE_DELAY = '6000';
     process.env.OTEL_BSP_EXPORT_TIMEOUT = '10000';
-    setGlobalConfiguration({ file_format: '1.0-rc.2' });
+    setGlobalConfiguration({ file_format: '1.2' });
     t.after(resetConfiguration);
 
     const exporter = new InMemorySpanExporter();
@@ -373,7 +400,7 @@ describe('options', () => {
 
   it('uses no default span exporters when YAML omits the tracer provider', (t) => {
     process.env.OTEL_TRACES_EXPORTER = 'invalid-key';
-    setGlobalConfiguration({ file_format: '1.0-rc.2' });
+    setGlobalConfiguration({ file_format: '1.2' });
     t.after(resetConfiguration);
 
     const options = _setDefaultOptions();
@@ -382,6 +409,19 @@ describe('options', () => {
   });
 
   describe('OTEL_TRACES_SAMPLER', () => {
+    it('reports an unrecognized file sampler', (t) => {
+      process.env.OTEL_TRACES_SAMPLER = 'always_off';
+      setGlobalConfiguration({
+        file_format: '1.2',
+        tracer_provider: { processors: [], sampler: { custom: {} } },
+      });
+      t.after(resetConfiguration);
+      assert.throws(
+        () => _setDefaultOptions(),
+        /Unsupported configured sampler: custom/
+      );
+    });
+
     it('uses a standard sampler from the environment', () => {
       process.env.OTEL_TRACES_SAMPLER = 'always_off';
 
@@ -495,27 +535,15 @@ describe('options', () => {
       );
     });
 
-    it('warns when specifying an invalid protocol for realm transport and defaults to HTTP', () => {
+    it('rejects gRPC even when a realm is configured', () => {
       process.env.SPLUNK_REALM = 'us0';
       process.env.SPLUNK_ACCESS_TOKEN = 'abc';
       process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = 'grpc';
-
       const options = _setDefaultOptions();
-      const exporters = options.spanExporterFactory(options);
-
-      assert.ok(Array.isArray(exporters));
-      const [exporter] = exporters;
-      assert.ok(exporter instanceof OTLPTraceExporter);
-      assert.deepStrictEqual(
-        utils.exporterUrl(exporter),
-        'https://ingest.us0.observability.splunkcloud.com/v2/trace/otlp'
+      assert.throws(
+        () => options.spanExporterFactory(options),
+        /Unsupported OTLP traces protocol "grpc".*http\/protobuf/
       );
-      const oneLogMatches = logger.warn.mock.calls.some((call) =>
-        call.arguments[0].includes(
-          `OTLP span exporter factory: defaulting protocol to 'http/protobuf' instead of grpc due to realm being defined.`
-        )
-      );
-      assert.ok(oneLogMatches);
     });
 
     it('warns when realm and endpoint are both set', () => {
@@ -555,26 +583,26 @@ describe('options', () => {
       const options = _setDefaultOptions();
       assert.throws(() => {
         options.spanExporterFactory(options);
-      }, 'OTLP span exporter factory: expected OTLP protocol to be either grpc or http/protobuf, got http/json.');
+      }, /Unsupported OTLP traces protocol "http\/json"/);
     });
 
-    it('is possible to use OTEL_EXPORTER_OTLP_PROTOCOL', () => {
+    it('rejects gRPC selected through the shared OTLP protocol', () => {
+      process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'grpc';
+      const options = _setDefaultOptions();
+      assert.throws(
+        () => options.spanExporterFactory(options),
+        /Unsupported OTLP traces protocol "grpc"/
+      );
+    });
+
+    it('prefers OTEL_EXPORTER_OTLP_TRACES_PROTOCOL over OTEL_EXPORTER_OTLP_PROTOCOL', () => {
+      process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = 'http/protobuf';
       process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'grpc';
       const options = _setDefaultOptions();
       const exporters = options.spanExporterFactory(options);
       assert.ok(Array.isArray(exporters));
       const [exporter] = exporters;
-      assert.ok(exporter instanceof OTLPGrpcTraceExporter);
-    });
-
-    it('prefers OTEL_EXPORTER_OTLP_TRACES_PROTOCOL over OTEL_EXPORTER_OTLP_PROTOCOL', () => {
-      process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = 'grpc';
-      process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'http/protobuf';
-      const options = _setDefaultOptions();
-      const exporters = options.spanExporterFactory(options);
-      assert.ok(Array.isArray(exporters));
-      const [exporter] = exporters;
-      assert.ok(exporter instanceof OTLPGrpcTraceExporter);
+      assert.ok(exporter instanceof OTLPTraceExporter);
     });
 
     it('is possible to use OTEL_EXPORTER_OTLP_ENDPOINT', () => {

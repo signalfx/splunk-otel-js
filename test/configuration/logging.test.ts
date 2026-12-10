@@ -41,7 +41,6 @@ import { parseOptionsAndConfigureInstrumentations } from '../../src/instrumentat
 import { strict as assert } from 'assert';
 import { describe, it } from 'node:test';
 import { loadAndSetExampleConfig } from './utils';
-import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
 
 describe('logger provider via config file', () => {
   describe('startLogging', () => {
@@ -85,8 +84,6 @@ describe('logger provider via config file', () => {
 
       const bspExporter = batchProcessor['_exporter'];
 
-      assert.ok(bspExporter instanceof OTLPLogExporter);
-
       const delegate = bspExporter['_delegate'];
       const transportParams =
         delegate['_transport']['_transport']['_parameters'];
@@ -98,7 +95,7 @@ describe('logger provider via config file', () => {
       );
       assert.deepStrictEqual(await transportParams.headers(), {
         'api-key': '1234',
-        'Content-Type': 'application/json',
+        'Content-Type': 'application/x-protobuf',
       });
     });
 

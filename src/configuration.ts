@@ -14,165 +14,145 @@
  * limitations under the License.
  */
 
-import {
-  ensureResourcePath,
-  getEnvArray,
-  getEnvBoolean,
-  getEnvNumber,
-  getEnvValueByPrecedence,
-  getNonEmptyEnvVar,
-  resolveOtlpExporterUrl,
-} from './utils';
+import { getEnvBoolean, getEnvNumber, getNonEmptyEnvVar } from './utils';
 import { EnvVarKey } from './types';
-import {
-  AttributeNameValue,
-  AttributeNameValue as ConfigAttributeNameValue,
-  Resource as ConfigResource,
-  OpenTelemetryConfiguration,
-  Sampler as ConfigSchemaSampler,
-} from './configuration/schema';
-import {
-  AlwaysOffSampler,
-  AlwaysOnSampler,
-  ParentBasedSampler,
-  TraceIdRatioBasedSampler,
-} from '@opentelemetry/sdk-trace';
-import { Sampler } from '@opentelemetry/sdk-trace';
-import { parseDocument, stringify as stringifyYaml, visit } from 'yaml';
-import { bundledInstrumentations } from './instrumentations';
+import { makeSampler } from './configuration/sampler';
+import type { Sampler } from '@opentelemetry/sdk-trace';
+import { stringify as stringifyYaml } from 'yaml';
 import {
   emptyResource,
   Resource,
   resourceFromAttributes,
 } from '@opentelemetry/resources';
-import { AttributeValue } from '@opentelemetry/api';
-import { convertSubstitution, envSubstitute } from './configuration/substitute';
+import { diag } from '@opentelemetry/api';
+import { config as configApi } from '@opentelemetry/api-config';
+import {
+  type BatchSpanProcessorConfigModel as ConfigBatchSpanProcessor,
+  createConfigProvider,
+  mergePropagatorCompositeConfig,
+  mergeResourceAttributesConfig,
+} from '@opentelemetry/sdk-config';
+import { getNumberFromEnv } from '@opentelemetry/core';
+import {
+  configuredOtlpEndpoint,
+  type SignalName,
+} from './configuration/convert';
 import { getEffectiveState } from './opamp/effective-state';
 import { DEFAULT_SNAPSHOT_SELECTION_PROBABILITY } from './tracing/snapshots';
+import { fileLogLevel, type DistroConfiguration } from './configuration/file';
+import type { SplunkConfiguration } from './configuration/splunk';
 
-type ConfigSampler = ConfigSchemaSampler;
-
-export type SplunkConfiguration = {
-  use_bundled_instrumentations?: boolean;
-  package_name_filter?: string[];
-  runtime_metrics?: {
-    collection_interval?: number;
-  } | null;
-  debug_metrics_enabled?: boolean;
-  // TODO: Proper types for this one (instrumentation shortnames)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  instrumentations?: any;
-  profiling?: {
-    exporter?: {
-      otlp_log_http?: {
-        endpoint?: string | null;
-      };
-    };
-    always_on?: {
-      cpu_profiler?: {
-        sampling_interval?: number;
-        collection_interval?: number;
-      };
-      memory_profiler?: {
-        max_stack_depth?: number;
-      } | null;
-    };
-    callgraphs?: {
-      sampling_interval?: number;
-      selection_probability?: number;
-    } | null;
-  };
-  opamp?: {
-    endpoint?: string | null;
-    features?: {
-      remote_config?: boolean | null;
-    } | null;
-  };
-};
-export type DistroConfiguration = OpenTelemetryConfiguration & {
-  distribution?: {
-    splunk?: SplunkConfiguration;
-  };
-};
-
-export type SplunkRuntimeMetricsConf = {
-  collectionInterval?: number;
-};
-
-export function loadConfiguration(content: string): DistroConfiguration {
-  const doc = parseDocument(content);
-
-  if (doc.errors.length > 0) {
-    throw doc.errors[0];
-  }
-
-  visit(doc, {
-    Scalar: (key, node) => {
-      if (key !== 'value') {
-        return undefined;
-      }
-
-      const value = node.value;
-      if (typeof value === 'string') {
-        const sub = envSubstitute(value, (key) => process.env[key]);
-
-        if (node.type !== 'QUOTE_DOUBLE') {
-          node.value = convertSubstitution(sub);
-        } else {
-          node.value = sub;
-        }
-      }
-
-      return undefined;
-    },
-  });
-
-  rawGlobalConfiguration = doc.toString();
-
-  return doc.toJS();
-}
+export type { DistroConfiguration, SplunkConfiguration };
+export type SplunkRuntimeMetricsConf = { collectionInterval?: number };
 
 let globalConfiguration: DistroConfiguration | undefined;
-let rawGlobalConfiguration: string | undefined;
+
+export function registerInstrumentationConfig() {
+  const config = globalConfiguration;
+  if (!config) return;
+  if (
+    [
+      config.attribute_limits,
+      config.tracer_provider?.limits,
+      config.logger_provider?.limits,
+    ].some((limits) => limits?.attribute_value_depth_limit != null)
+  ) {
+    diag.warn('The Node SDK does not support attribute_value_depth_limit');
+  }
+  if (
+    config.meter_provider?.['view_matching_mode/development'] === 'composable'
+  ) {
+    diag.warn('The Node SDK supports independent metric views only');
+  }
+  if (
+    config.tracer_provider?.['tracer_configurator/development'] ||
+    config.meter_provider?.['meter_configurator/development']
+  ) {
+    diag.warn(
+      'The Node SDK does not support tracer_configurator/development or meter_configurator/development'
+    );
+  }
+  if (
+    config.meter_provider?.exemplar_filter &&
+    config.meter_provider.exemplar_filter !== 'always_off'
+  ) {
+    diag.warn('The Node SDK does not collect metric exemplars');
+  }
+  const provider = createConfigProvider(config);
+  if (!configApi.setGlobalConfigProvider(provider)) return;
+  return () => {
+    if (configApi.getConfigProvider() === provider) configApi.disable();
+  };
+}
 
 export function setGlobalConfiguration(config: DistroConfiguration) {
   globalConfiguration = config;
+}
+
+// Tests run applications with different configurations in the same process.
+export function resetConfiguration() {
+  globalConfiguration = undefined;
 }
 
 export function hasDeclarativeConfig(): boolean {
   return globalConfiguration !== undefined;
 }
 
-// Test-only: clears the loaded declarative configuration state so the next
-// getLoadedConfigurationString() call reverts to the environment format.
-export function resetConfiguration() {
-  globalConfiguration = undefined;
-  rawGlobalConfiguration = undefined;
-}
+type BatchProcessorSettings = Omit<ConfigBatchSpanProcessor, 'exporter'>;
 
-function findAttributeValue(attributes: AttributeNameValue[], name: string) {
-  for (let i = 0; i < attributes.length; i++) {
-    const attrib = attributes[i];
-
-    if (attrib.name === name) {
-      return attrib.value;
-    }
+function configuredInteger(name: string, value: unknown, minimum: number) {
+  if (value == null) return undefined;
+  if (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= minimum
+  ) {
+    return value;
   }
-
+  diag.warn(`Ignoring ${name}=${value} (expected an integer >= ${minimum}).`);
   return undefined;
 }
 
-function getInstrumentationConf(
-  config: DistroConfiguration,
-  instrumentationName: string
-): Record<string, unknown> | undefined {
-  const conf = splunkConfig(config)?.instrumentations?.[instrumentationName];
+export function getConfigLimit(
+  keys: EnvVarKey | EnvVarKey[],
+  defaultValue: number
+): number {
+  for (const key of Array.isArray(keys) ? keys : [keys]) {
+    const value =
+      globalConfiguration === undefined
+        ? getNumberFromEnv(key)
+        : fetchConfigValue(key, globalConfiguration);
+    const limit = configuredInteger(key, value, 0);
+    if (limit !== undefined) return limit;
+  }
+  return defaultValue;
+}
 
-  if (conf === null || typeof conf !== 'object') {
-    return undefined;
+export function getBatchProcessorOptions(
+  prefix: 'OTEL_BSP' | 'OTEL_BLRP',
+  batch?: BatchProcessorSettings
+) {
+  const fromFile = batch !== undefined || hasDeclarativeConfig();
+  function read(
+    field: keyof BatchProcessorSettings,
+    envSuffix: string,
+    minimum: number
+  ) {
+    const name = fromFile ? field : `${prefix}_${envSuffix}`;
+    const value = fromFile ? batch?.[field] : getNumberFromEnv(name);
+    return configuredInteger(name, value, minimum);
   }
 
-  return conf as Record<string, unknown>;
+  return {
+    maxQueueSize: read('max_queue_size', 'MAX_QUEUE_SIZE', 1),
+    maxExportBatchSize: read(
+      'max_export_batch_size',
+      'MAX_EXPORT_BATCH_SIZE',
+      1
+    ),
+    scheduledDelayMillis: read('schedule_delay', 'SCHEDULE_DELAY', 0),
+    exportTimeoutMillis: read('export_timeout', 'EXPORT_TIMEOUT', 0),
+  };
 }
 
 function splunkConfig(
@@ -196,13 +176,10 @@ function fetchConfigValue(key: EnvVarKey, config: DistroConfiguration) {
       return config.tracer_provider?.limits?.link_attribute_count_limit;
     }
     case 'OTEL_LOG_LEVEL': {
-      return config.log_level;
+      return fileLogLevel(config.log_level);
     }
     case 'OTEL_SERVICE_NAME': {
-      return findAttributeValue(
-        config.resource?.attributes || [],
-        'service.name'
-      );
+      return configGetResource().attributes['service.name'];
     }
     case 'OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT': {
       return config.tracer_provider?.limits?.attribute_count_limit;
@@ -215,15 +192,6 @@ function fetchConfigValue(key: EnvVarKey, config: DistroConfiguration) {
     }
     case 'OTEL_SPAN_LINK_COUNT_LIMIT': {
       return config.tracer_provider?.limits?.link_count_limit;
-    }
-    case 'SPLUNK_AUTOINSTRUMENT_PACKAGE_NAMES': {
-      const filter = splunkConfig(config)?.package_name_filter;
-
-      if (Array.isArray(filter)) {
-        return filter.map((v) => String(v));
-      }
-
-      return undefined;
     }
     case 'SPLUNK_AUTOMATIC_LOG_COLLECTION': {
       return config.logger_provider !== undefined;
@@ -286,15 +254,8 @@ function fetchConfigValue(key: EnvVarKey, config: DistroConfiguration) {
       return undefined;
     }
     case 'SPLUNK_TRACE_RESPONSE_HEADER_ENABLED': {
-      const httpConf = getInstrumentationConf(config, 'http');
-
-      const value = httpConf?.['trace_response_header_enabled'];
-
-      if (typeof value === 'boolean') {
-        return value;
-      }
-
-      return undefined;
+      return splunkConfig(config)?.instrumentations?.http
+        ?.trace_response_header_enabled;
     }
     case 'OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT': {
       return config?.logger_provider?.limits?.attribute_count_limit;
@@ -324,26 +285,12 @@ function fetchConfigValue(key: EnvVarKey, config: DistroConfiguration) {
       return splunkConfig(config)?.runtime_metrics?.collection_interval;
     }
     case 'SPLUNK_REDIS_INCLUDE_COMMAND_ARGS': {
-      const redisConf = getInstrumentationConf(config, 'redis');
-
-      const value = redisConf?.['include_command_args'];
-
-      if (typeof value === 'boolean') {
-        return value;
-      }
-
-      return undefined;
+      return splunkConfig(config)?.instrumentations?.redis
+        ?.include_command_args;
     }
     case 'SPLUNK_GRAPHQL_RESOLVE_SPANS_ENABLED': {
-      const conf = getInstrumentationConf(config, 'graphql');
-
-      const value = conf?.['resolve_spans_enabled'];
-
-      if (typeof value === 'boolean') {
-        return value;
-      }
-
-      return undefined;
+      return splunkConfig(config)?.instrumentations?.graphql
+        ?.resolve_spans_enabled;
     }
     default: {
       const instrumentationPrefix = 'OTEL_INSTRUMENTATION_';
@@ -359,22 +306,10 @@ function fetchConfigValue(key: EnvVarKey, config: DistroConfiguration) {
           )
           .toLowerCase();
 
-        for (const instr of bundledInstrumentations) {
-          if (instr.shortName === shortName) {
-            const instrumentation =
-              splunkConfig(config)?.instrumentations?.[shortName];
-
-            if (
-              instrumentation !== null &&
-              typeof instrumentation === 'object' &&
-              instrumentation['disabled'] === true
-            ) {
-              return false;
-            }
-
-            return instr.disabledByDefault !== true;
-          }
-        }
+        const instrumentation =
+          splunkConfig(config)?.instrumentations?.[shortName];
+        if (typeof instrumentation?.disabled === 'boolean')
+          return !instrumentation.disabled;
       }
 
       return undefined;
@@ -382,141 +317,27 @@ function fetchConfigValue(key: EnvVarKey, config: DistroConfiguration) {
   }
 }
 
-function resourceFromString(resourceString: string): Resource {
-  const values = resourceString.split(',');
-
-  const attributes: Record<string, string> = {};
-  for (const s of values) {
-    const assignment = s.trim().split('=');
-
-    if (assignment.length === 2) {
-      const [k, v] = assignment;
-      attributes[k] = v;
-    }
-  }
-
-  return resourceFromAttributes(attributes);
-}
-
-function valueFromConfigAttributeNameValue(
-  attr: ConfigAttributeNameValue
-): string | boolean | number | string[] | number[] | boolean[] {
-  switch (attr.type) {
-    case 'string': {
-      if (typeof attr.value === 'string') {
-        return attr.value;
-      }
-      break;
-    }
-    case 'int':
-    case 'double': {
-      if (typeof attr.value === 'number') {
-        return attr.value;
-      }
-      break;
-    }
-    case 'bool': {
-      if (typeof attr.value === 'boolean') {
-        return attr.value;
-      }
-      break;
-    }
-    case 'string_array': {
-      if (Array.isArray(attr.value)) {
-        const values: string[] = [];
-
-        for (const v of attr.value) {
-          values.push(String(v));
-        }
-
-        return values;
-      }
-
-      break;
-    }
-    case 'double_array':
-    case 'int_array': {
-      if (Array.isArray(attr.value)) {
-        const values: number[] = [];
-
-        for (const v of attr.value) {
-          values.push(Number(v));
-        }
-
-        return values;
-      }
-
-      break;
-    }
-    case 'bool_array': {
-      if (Array.isArray(attr.value)) {
-        const values: boolean[] = [];
-
-        for (const v of attr.value) {
-          values.push(Boolean(v));
-        }
-
-        return values;
-      }
-
-      break;
-    }
-    default:
-      return String(attr.value);
-  }
-
-  return String(attr.value);
-}
-
-function resourceFromConfigAttributes(
-  configAttributes: ConfigResource['attributes']
-): Resource {
-  if (configAttributes === undefined || configAttributes === null) {
-    return emptyResource();
-  }
-
-  const attributes: Record<string, AttributeValue> = {};
-
-  for (const attr of configAttributes) {
-    attributes[attr.name] = valueFromConfigAttributeNameValue(attr);
-  }
-
-  return resourceFromAttributes(attributes);
-}
-
 export function configGetResource(): Resource {
-  if (globalConfiguration === undefined) {
-    return emptyResource();
-  }
+  const resource = globalConfiguration?.resource;
+  if (!resource) return emptyResource();
 
-  const configResource = globalConfiguration.resource;
-
-  if (isNil(configResource)) {
-    return emptyResource();
-  }
-
-  const attributesListResource = resourceFromString(
-    configResource?.attributes_list || ''
+  const attributes =
+    mergeResourceAttributesConfig(
+      resource.attributes?.filter((attr) => attr.value !== null),
+      resource.attributes_list
+    ) ?? [];
+  return resourceFromAttributes(
+    Object.fromEntries(attributes.map((attr) => [attr.name, attr.value])),
+    { schemaUrl: resource.schema_url ?? undefined }
   );
-  const attributesResource = resourceFromConfigAttributes(
-    configResource?.attributes
-  );
-
-  return attributesListResource.merge(attributesResource);
 }
 
-export function getConfigResourceDetectors() {
+export function getConfigResourceDetection() {
   if (globalConfiguration === undefined) {
     return undefined;
   }
 
-  const detection = globalConfiguration.resource?.['detection/development'];
-
-  if (detection === undefined) {
-    return undefined;
-  }
-
-  return detection.detectors || [];
+  return globalConfiguration.resource?.['detection/development'] ?? {};
 }
 
 export function configGetPropagators() {
@@ -524,16 +345,12 @@ export function configGetPropagators() {
     return undefined;
   }
 
-  const compositePropagators = (
-    globalConfiguration.propagator?.composite || []
-  ).flatMap((v) => Object.keys(v));
-  const compositeListPropagators = (
-    globalConfiguration.propagator?.composite_list || ''
-  )
-    .split(',')
-    .map((v) => v.trim());
-
-  return [...new Set([...compositePropagators, ...compositeListPropagators])];
+  const config = globalConfiguration.propagator;
+  const entries = mergePropagatorCompositeConfig(
+    config?.composite,
+    config?.composite_list
+  );
+  return [...new Set(entries?.map((entry) => Object.keys(entry)[0]))];
 }
 
 export function configGetUriParameterCapture(): string[] {
@@ -541,77 +358,18 @@ export function configGetUriParameterCapture(): string[] {
     return [];
   }
 
-  const capture = getInstrumentationConf(globalConfiguration, 'http')?.[
-    'capture_uri_parameters'
-  ];
-
-  if (Array.isArray(capture)) {
-    return capture.map((v) => String(v));
-  }
-
-  return [];
+  return (
+    splunkConfig(
+      globalConfiguration
+    )?.instrumentations?.http?.capture_uri_parameters?.slice() ?? []
+  );
 }
 
-function makeSampler(sampler: ConfigSampler | undefined): Sampler | undefined {
-  if (sampler === null || sampler === undefined) {
-    return undefined;
-  }
-
-  if (sampler.always_on !== undefined) {
-    return new AlwaysOnSampler();
-  }
-
-  if (sampler.always_off !== undefined) {
-    return new AlwaysOffSampler();
-  }
-
-  if (sampler.trace_id_ratio_based !== undefined) {
-    const ratioBased = sampler.trace_id_ratio_based;
-    return new TraceIdRatioBasedSampler(ratioBased.ratio ?? undefined);
-  }
-
-  // TODO: Support probability based sampler once available in OTel.
-
-  return undefined;
-}
-
-export function configGetSampler() {
-  if (globalConfiguration === undefined) {
-    return undefined;
-  }
-
-  const sampler = globalConfiguration.tracer_provider?.sampler;
-
-  if (sampler === undefined || sampler.always_on !== undefined) {
-    // We use AlwaysOnSampler by default instead of parent based.
-    return new AlwaysOnSampler();
-  }
-
-  if (sampler.always_off !== undefined) {
-    return new AlwaysOffSampler();
-  }
-
-  if (sampler.parent_based !== undefined) {
-    const parentBased = sampler.parent_based;
-
-    return new ParentBasedSampler({
-      root: makeSampler(parentBased.root) || new AlwaysOnSampler(),
-      remoteParentSampled: makeSampler(parentBased.remote_parent_sampled),
-      remoteParentNotSampled: makeSampler(
-        parentBased.remote_parent_not_sampled
-      ),
-      localParentSampled: makeSampler(parentBased.local_parent_sampled),
-      localParentNotSampled: makeSampler(parentBased.local_parent_not_sampled),
-    });
-  }
-
-  if (sampler.trace_id_ratio_based !== undefined) {
-    const ratioBased = sampler.trace_id_ratio_based;
-    return new TraceIdRatioBasedSampler(ratioBased.ratio ?? undefined);
-  }
-
-  // TODO: Should composite/development be supported?
-  return undefined;
+export function configGetSampler(): Sampler | undefined {
+  if (!globalConfiguration) return undefined;
+  return makeSampler(
+    globalConfiguration.tracer_provider?.sampler ?? { parent_based: null }
+  );
 }
 
 export function getConfigLogger() {
@@ -633,9 +391,7 @@ export function getNonEmptyConfigVar(key: EnvVarKey): string | undefined {
 
   const value = fetchConfigValue(key, globalConfiguration);
 
-  if (value === undefined) {
-    return value;
-  }
+  if (value == null) return undefined;
 
   return String(value);
 }
@@ -647,7 +403,7 @@ export function getConfigBoolean(key: EnvVarKey, defaultValue = true): boolean {
 
   const value = fetchConfigValue(key, globalConfiguration);
 
-  if (value === undefined) {
+  if (value == null) {
     return defaultValue;
   }
 
@@ -672,7 +428,7 @@ export function getConfigNumber(
     for (const k of key) {
       value = fetchConfigValue(k, globalConfiguration);
 
-      if (value !== undefined) {
+      if (value != null) {
         break;
       }
     }
@@ -680,7 +436,7 @@ export function getConfigNumber(
     value = fetchConfigValue(key, globalConfiguration);
   }
 
-  if (value === undefined) {
+  if (value == null) {
     return defaultValue;
   }
 
@@ -689,28 +445,6 @@ export function getConfigNumber(
   }
 
   return value;
-}
-
-export function getConfigArray(key: EnvVarKey): string[] | undefined {
-  if (globalConfiguration === undefined) {
-    return getEnvArray(key);
-  }
-
-  const value = fetchConfigValue(key, globalConfiguration);
-
-  if (value === undefined) {
-    return undefined;
-  }
-
-  if (!Array.isArray(value)) {
-    throw new Error(`Expected array value, got ${typeof value}`);
-  }
-
-  return value.map((v) => String(v));
-}
-
-function isNil<T>(v: T | undefined | null): boolean {
-  return v === undefined || v === null;
 }
 
 function quoteEnvValue(value: string | number | boolean | null): string {
@@ -771,51 +505,18 @@ function getEffectiveEnvironmentConfig(): string {
       state.callStackInterval ??
         getConfigNumber('SPLUNK_PROFILER_CALL_STACK_INTERVAL', 1000),
     ],
-    // In the pure-environment case there is, by definition, no declarative
-    // config file, so both config-file keys report null.
     ['OTEL_CONFIG_FILE', null],
-    ['OTEL_EXPERIMENTAL_CONFIG_FILE', null],
   ];
 
   return entries.map(([k, v]) => `${k}=${quoteEnvValue(v)}`).join('\n');
 }
-
-type SignalName = 'traces' | 'metrics' | 'logs';
-
-// OTLP/HTTP signal resource paths. The traces and metrics declarative exporter
-// factories append these to a host-only endpoint via ensureResourcePath; the
-// logs factory does not, so it is intentionally absent here.
-const OTLP_HTTP_RESOURCE_PATHS: Partial<Record<SignalName, string>> = {
-  traces: '/v1/traces',
-  metrics: '/v1/metrics',
-};
-
-// Signal-specific OTLP endpoint env vars, used to mirror the SDK precedence when
-// a declarative exporter omits the endpoint (see projectExporterEndpoint).
-const OTLP_SIGNAL_ENDPOINT_KEYS: Record<SignalName, EnvVarKey> = {
-  traces: 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
-  metrics: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
-  logs: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT',
-};
-
-// Full per-signal OTLP/HTTP resource paths. Unlike OTLP_HTTP_RESOURCE_PATHS
-// (which omits logs because the logs factory uses a configured endpoint
-// verbatim), this includes logs: when the endpoint is omitted the factory
-// passes url: undefined and the SDK appends the signal path to the base env
-// endpoint for every signal, including logs.
-const OTLP_SIGNAL_RESOURCE_PATHS: Record<SignalName, string> = {
-  traces: '/v1/traces',
-  metrics: '/v1/metrics',
-  logs: '/v1/logs',
-};
 
 // Minimal structural views of the declarative schema, capturing only the
 // fields the projection reads. The concrete schema types (SpanExporter,
 // LogRecordProcessor, MetricReader, ...) are all assignable to these, so the
 // projection can share one code path across signals.
 interface OtlpExporterView {
-  otlp_http?: { endpoint?: string | null };
-  otlp_grpc?: { endpoint?: string | null };
+  otlp_http?: { endpoint?: string | null } | null;
 }
 
 interface SignalProcessorView {
@@ -823,63 +524,16 @@ interface SignalProcessorView {
   simple?: { exporter?: OtlpExporterView };
 }
 
-// Projects a declarative exporter block down to just its endpoint(s), supplying
-// the OTLP default when an exporter omits the endpoint (the SDK uses these
-// defaults). Returns undefined when no OTLP exporter is present.
 function projectExporterEndpoint(
   exporter: OtlpExporterView | undefined,
   signal: SignalName
-): Record<string, { endpoint: string | null }> | undefined {
-  if (exporter === undefined) {
-    return undefined;
-  }
-
-  const out: Record<string, { endpoint: string | null }> = {};
-
-  if (exporter.otlp_http != null) {
-    const configured = exporter.otlp_http.endpoint;
-    const resourcePath = OTLP_HTTP_RESOURCE_PATHS[signal];
-    let endpoint: string;
-    if (configured != null) {
-      // A configured endpoint reaches the factory as-is: traces/metrics append
-      // the signal resource path to a host-only URL (ensureResourcePath only
-      // appends when the URL has no path); logs use it verbatim.
-      endpoint =
-        resourcePath !== undefined
-          ? (ensureResourcePath(configured, resourcePath) ?? configured)
-          : configured;
-    } else {
-      // The endpoint is omitted, so the factory passes url: undefined and the
-      // SDK resolves it from OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT, then the base
-      // OTEL_EXPORTER_OTLP_ENDPOINT (with the signal path appended), then the
-      // localhost default. Report whichever the exporter will actually use
-      // rather than hard-coding localhost.
-      endpoint = resolveOtlpExporterUrl({
-        endpoint: undefined,
-        protocol: 'http/protobuf',
-        signalEndpointKey: OTLP_SIGNAL_ENDPOINT_KEYS[signal],
-        resourcePath: OTLP_SIGNAL_RESOURCE_PATHS[signal],
-      });
-    }
-    out.otlp_http = { endpoint };
-  }
-  if (exporter.otlp_grpc != null) {
-    const configured = exporter.otlp_grpc.endpoint;
-    // gRPC has no resource path; a configured endpoint is used verbatim, an
-    // omitted one resolves through the same env-var precedence as http.
-    out.otlp_grpc = {
-      endpoint:
-        configured ??
-        resolveOtlpExporterUrl({
-          endpoint: undefined,
-          protocol: 'grpc',
-          signalEndpointKey: OTLP_SIGNAL_ENDPOINT_KEYS[signal],
-          resourcePath: OTLP_SIGNAL_RESOURCE_PATHS[signal],
-        }),
-    };
-  }
-
-  return Object.keys(out).length > 0 ? out : undefined;
+) {
+  if (exporter?.otlp_http === undefined) return undefined;
+  return {
+    otlp_http: {
+      endpoint: configuredOtlpEndpoint(signal, exporter.otlp_http?.endpoint),
+    },
+  };
 }
 
 // Projects a span/log record processor (batch|simple) to a minimal form that
@@ -1017,8 +671,10 @@ function projectProfiling(config: DistroConfiguration): object | undefined {
 // the loaded declarative config containing only the required fields. Values are
 // sourced from the already env-substituted globalConfiguration, so config
 // templates are reported as their evaluated values.
-function getEffectiveDeclarativeConfig(): string {
-  const config = globalConfiguration ?? ({} as DistroConfiguration);
+function getEffectiveDeclarativeConfig(
+  configFilePath: string | undefined
+): string {
+  const config: DistroConfiguration = globalConfiguration ?? {};
 
   // A signal pipeline can be declared in the file yet disabled via the
   // programmatic API or an env var, in which case it never starts and must not
@@ -1038,13 +694,8 @@ function getEffectiveDeclarativeConfig(): string {
       : projectProcessorList(config.logger_provider?.processors, 'logs');
   const distribution = projectProfiling(config);
 
-  // The config-file paths are environment variables that point at the loaded
-  // file, not fields within the declarative config itself, so read them from
-  // the environment directly rather than via the config object.
   const doc: Record<string, unknown> = {
-    otel_config_file: getNonEmptyEnvVar('OTEL_CONFIG_FILE') ?? null,
-    otel_experimental_config_file:
-      getNonEmptyEnvVar('OTEL_EXPERIMENTAL_CONFIG_FILE') ?? null,
+    otel_config_file: configFilePath ?? null,
   };
 
   if (tracerProvider !== undefined) {
@@ -1063,31 +714,17 @@ function getEffectiveDeclarativeConfig(): string {
   return stringifyYaml(doc);
 }
 
-// The AgentConfigFile name for the declarative format must match the filename
-// of the config that was actually loaded, including its path. The distro loads
-// the declarative config from OTEL_CONFIG_FILE, falling back to the deprecated
-// OTEL_EXPERIMENTAL_CONFIG_FILE (see start.ts), so the name is taken with the
-// same precedence — otherwise the loaded file's body would be attributed to a
-// path that was never read. A defaulted name must still be provided per spec.
-function effectiveDeclarativeConfigName(): string {
-  return (
-    getEnvValueByPrecedence([
-      'OTEL_CONFIG_FILE',
-      'OTEL_EXPERIMENTAL_CONFIG_FILE',
-    ]) ?? 'config.yaml'
-  );
-}
-
 export function getLoadedConfigurationString(): {
   type: 'yaml' | 'env';
   name: string;
   content: string;
 } {
-  if (rawGlobalConfiguration !== undefined) {
+  if (globalConfiguration !== undefined) {
+    const configFilePath = getNonEmptyEnvVar('OTEL_CONFIG_FILE');
     return {
       type: 'yaml',
-      name: effectiveDeclarativeConfigName(),
-      content: getEffectiveDeclarativeConfig(),
+      name: configFilePath ?? 'config.yaml',
+      content: getEffectiveDeclarativeConfig(configFilePath),
     };
   }
 
