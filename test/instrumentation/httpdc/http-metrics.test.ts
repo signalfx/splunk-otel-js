@@ -236,10 +236,18 @@ describe('metrics', { skip: !isSupported() }, () => {
         const beforeEnd = await metricReader.collect();
         assert.strictEqual(beforeEnd.resourceMetrics.scopeMetrics.length, 0);
       } finally {
-        const completed = once(response, interrupted ? 'error' : 'end');
-        if (interrupted) streamingResponse.destroy();
-        else streamingResponse.end('final chunk');
-        await completed;
+        if (interrupted) {
+          const completed = Promise.all([
+            once(response, 'error'),
+            once(streamingResponse, 'close'),
+          ]);
+          streamingResponse.destroy();
+          await completed;
+        } else {
+          const completed = once(response, 'end');
+          streamingResponse.end('final chunk');
+          await completed;
+        }
       }
       const spans = exporter.getFinishedSpans();
       assert.strictEqual(spans.length, 2);
