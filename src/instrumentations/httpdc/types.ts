@@ -15,10 +15,7 @@
  */
 import { Span, Attributes } from '@opentelemetry/api';
 import { ClientRequest, IncomingMessage, ServerResponse } from 'http';
-import {
-  InstrumentationConfig,
-  SemconvStability,
-} from '@opentelemetry/instrumentation';
+import { InstrumentationConfig } from '@opentelemetry/instrumentation';
 
 export interface HttpCustomAttributeFunction {
   (
@@ -74,8 +71,6 @@ export interface HttpDcInstrumentationConfig extends InstrumentationConfig {
   startIncomingSpanHook?: StartIncomingSpanCustomAttributeFunction;
   /** Function for adding custom attributes before a span is started in outgoingRequest */
   startOutgoingSpanHook?: StartOutgoingSpanCustomAttributeFunction;
-  /** The primary server name of the matched virtual host. */
-  serverName?: string;
   /** Require parent to create span for outgoing requests */
   requireParentforOutgoingSpans?: boolean;
   /** Require parent to create span for incoming requests */
@@ -91,18 +86,15 @@ export interface HttpDcInstrumentationConfig extends InstrumentationConfig {
    **/
   enableSyntheticSourceDetection?: boolean;
   /**
-   * Controls which semantic-convention attributes are emitted on spans.
-   * Default: 'OLD'.
-   * When this option is set, it takes precedence over any value provided via
-   * the OTEL_SEMCONV_STABILITY_OPT_IN environment variable.
-   */
-  semconvStability?: SemconvStability;
-  /**
-   * [Optional] Additional query parameters to redact.
-   * Use this to specify custom query strings that contain sensitive information.
-   * These will replace/overwrite the default query strings that are to be redacted.
-   * @example default strings ['sig','Signature','AWSAccessKeyId','X-Goog-Signature']
+   * Query parameter names to redact in outgoing `url.full` attributes.
+   * Replaces the built-in list. An empty array disables query redaction on the client.
    * @experimental
    */
   redactedQueryParams?: string[];
+  /**
+   * Query parameter names to redact in incoming `url.query` attributes.
+   * Replaces the built-in list. An empty array disables query redaction on the server.
+   * @experimental
+   */
+  redactedQueryParamsServer?: string[];
 }

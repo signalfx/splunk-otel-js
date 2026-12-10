@@ -14,23 +14,21 @@
  * limitations under the License.
  */
 import {
+  Context,
   context,
   propagation,
   ROOT_CONTEXT,
   Span,
   SpanKind,
   SpanOptions,
-  SpanStatus,
   SpanStatusCode,
   trace,
   Attributes,
   Histogram,
   ValueType,
-  HrTime,
   INVALID_SPAN_CONTEXT,
 } from '@opentelemetry/api';
 import {
-  RPCMetadata,
   RPCType,
   setRPCMetadata,
   isTracingSuppressed,
@@ -46,9 +44,9 @@ import {
   InstrumentationBase,
   InstrumentationNodeModuleDefinition,
   safeExecuteInTheMiddle,
-  SemconvStability,
-  semconvStabilityFromStr,
+  readDeclarativeConfig,
 } from '@opentelemetry/instrumentation';
+import type { ConfigProvider } from '@opentelemetry/api-config';
 import { errorMonitor } from 'events';
 import {
   ATTR_ERROR_TYPE,
@@ -61,26 +59,21 @@ import {
   ATTR_URL_SCHEME,
   METRIC_HTTP_CLIENT_REQUEST_DURATION,
   METRIC_HTTP_SERVER_REQUEST_DURATION,
-  SEMATTRS_HTTP_METHOD,
-  SEMATTRS_NET_PEER_NAME,
-  SEMATTRS_NET_PEER_PORT,
+  ATTR_NETWORK_PEER_ADDRESS,
+  ATTR_NETWORK_PEER_PORT,
 } from '@opentelemetry/semantic-conventions';
 import {
   getIncomingRequestAttributes,
   getIncomingRequestAttributesOnResponse,
-  getOutgoingRequestAttributesOnResponse,
+  getOutgoingResponseMetricAttributes,
+  getClientRequestOptions,
+  getClientErrorMetricAttributes,
   getOutgoingRequestAttributes,
   headerCapture,
   parseResponseStatus,
   setSpanWithError,
-  getIncomingRequestMetricAttributes,
-  getOutgoingRequestMetricAttributes,
-  getIncomingRequestMetricAttributesOnResponse,
-  getIncomingStableRequestMetricAttributesOnResponse,
-  getOutgoingRequestMetricAttributesOnResponse,
-  getOutgoingStableRequestMetricAttributesOnResponse,
 } from './utils';
-import { Err, Http } from './internal-types';
+import { Http, Https } from './internal-types';
 import * as diagnostics_channel from 'node:diagnostics_channel';
 
 const INSTRUMENTATION_SYMBOL = Symbol.for('HTTPDC_INSTRUMENTATION');
@@ -88,47 +81,30 @@ const INSTRUMENTATION_SYMBOL = Symbol.for('HTTPDC_INSTRUMENTATION');
 type WithInstrumentation = {
   [INSTRUMENTATION_SYMBOL]?: SpanDetails;
 };
-type TracedServerResponse = http.ServerResponse & WithInstrumentation;
-type TracedClientRequest = http.ClientRequest & WithInstrumentation;
+type TracedServerResponse = http.ServerResponse & {
+  [INSTRUMENTATION_SYMBOL]?: SpanDetails & { requestContext: Context };
+};
+type TracedClientRequest = http.ClientRequest & {
+  [INSTRUMENTATION_SYMBOL]?: SpanDetails & { responseReceived?: boolean };
+};
 
 /**
  * `node:http` and `node:https` instrumentation for OpenTelemetry
  */
 export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumentationConfig> {
   private _headerCapture;
-  declare private _oldHttpServerDurationHistogram: Histogram;
-  declare private _stableHttpServerDurationHistogram: Histogram;
-  declare private _oldHttpClientDurationHistogram: Histogram;
-  declare private _stableHttpClientDurationHistogram: Histogram;
-  private _semconvStability: SemconvStability = SemconvStability.OLD;
+  declare private _httpServerDurationHistogram: Histogram;
+  declare private _httpClientDurationHistogram: Histogram;
+  // Node publishes http.client.request.created synchronously inside request/get.
+  private _clientRequestArgs?: unknown[];
 
   constructor(config: HttpDcInstrumentationConfig = {}) {
     super('@opentelemetry/instrumentation-httpdc', VERSION, config);
     this._headerCapture = this._createHeaderCapture();
-    this._semconvStability = semconvStabilityFromStr(
-      'http',
-      process.env.OTEL_SEMCONV_STABILITY_OPT_IN
-    );
   }
 
   protected override _updateMetricInstruments() {
-    this._oldHttpServerDurationHistogram = this.meter.createHistogram(
-      'http.server.duration',
-      {
-        description: 'Measures the duration of inbound HTTP requests.',
-        unit: 'ms',
-        valueType: ValueType.DOUBLE,
-      }
-    );
-    this._oldHttpClientDurationHistogram = this.meter.createHistogram(
-      'http.client.duration',
-      {
-        description: 'Measures the duration of outbound HTTP requests.',
-        unit: 'ms',
-        valueType: ValueType.DOUBLE,
-      }
-    );
-    this._stableHttpServerDurationHistogram = this.meter.createHistogram(
+    this._httpServerDurationHistogram = this.meter.createHistogram(
       METRIC_HTTP_SERVER_REQUEST_DURATION,
       {
         description: 'Duration of HTTP server requests.',
@@ -142,7 +118,7 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
         },
       }
     );
-    this._stableHttpClientDurationHistogram = this.meter.createHistogram(
+    this._httpClientDurationHistogram = this.meter.createHistogram(
       METRIC_HTTP_CLIENT_REQUEST_DURATION,
       {
         description: 'Duration of HTTP client requests.',
@@ -158,105 +134,94 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
     );
   }
 
-  private _recordServerDuration(
-    durationMs: number,
-    oldAttributes: Attributes | undefined,
-    stableAttributes: Attributes | undefined
-  ) {
-    if (oldAttributes && this._semconvStability & SemconvStability.OLD) {
-      // old histogram is counted in MS
-      this._oldHttpServerDurationHistogram.record(durationMs, oldAttributes);
-    }
-
-    if (stableAttributes && this._semconvStability & SemconvStability.STABLE) {
-      // stable histogram is counted in S
-      this._stableHttpServerDurationHistogram.record(
-        durationMs / 1000,
-        stableAttributes
-      );
-    }
-  }
-
-  private _recordClientDuration(
-    durationMs: number,
-    oldAttributes: Attributes | undefined,
-    stableAttributes: Attributes | undefined
-  ) {
-    if (oldAttributes && this._semconvStability & SemconvStability.OLD) {
-      // old histogram is counted in MS
-      this._oldHttpClientDurationHistogram.record(durationMs, oldAttributes);
-    }
-
-    if (stableAttributes && this._semconvStability & SemconvStability.STABLE) {
-      // stable histogram is counted in S
-      this._stableHttpClientDurationHistogram.record(
-        durationMs / 1000,
-        stableAttributes
-      );
-    }
+  setConfigProvider(configProvider: ConfigProvider): void {
+    const config = readDeclarativeConfig<HttpDcInstrumentationConfig>({
+      configProvider,
+      instrumentationName: this.instrumentationName,
+      generalDomains: ['http'],
+      currentConfig: { ...this.getConfig() },
+      diag: this._diag,
+      reader: (own, general) => ({
+        disableIncomingRequestInstrumentation: own.getBoolean(
+          'disable_incoming_request_instrumentation'
+        ),
+        disableOutgoingRequestInstrumentation: own.getBoolean(
+          'disable_outgoing_request_instrumentation'
+        ),
+        requireParentforIncomingSpans: own.getBoolean(
+          'require_parent_for_incoming_spans'
+        ),
+        requireParentforOutgoingSpans: own.getBoolean(
+          'require_parent_for_outgoing_spans'
+        ),
+        enableSyntheticSourceDetection: own.getBoolean(
+          'enable_synthetic_source_detection'
+        ),
+        redactedQueryParams: own.getStringArray('redacted_query_params'),
+        redactedQueryParamsServer: own.getStringArray(
+          'redacted_query_params_server'
+        ),
+        headersToSpanAttributes: {
+          client: {
+            requestHeaders: general.getStringArray(
+              'http.client.request_captured_headers'
+            ),
+            responseHeaders: general.getStringArray(
+              'http.client.response_captured_headers'
+            ),
+          },
+          server: {
+            requestHeaders: general.getStringArray(
+              'http.server.request_captured_headers'
+            ),
+            responseHeaders: general.getStringArray(
+              'http.server.response_captured_headers'
+            ),
+          },
+        },
+      }),
+    });
+    if (Object.keys(config).length)
+      this.setConfig({ ...this.getConfig(), ...config });
   }
 
   override setConfig(config: HttpDcInstrumentationConfig = {}): void {
     super.setConfig(config);
     this._headerCapture = this._createHeaderCapture();
-    this._semconvStability = config.semconvStability
-      ? config.semconvStability
-      : semconvStabilityFromStr(
-          'http',
-          process.env.OTEL_SEMCONV_STABILITY_OPT_IN
-        );
   }
 
-  private _wrapSyncClientError() {
+  private _wrapClientRequest(protocol: 'http:' | 'https:') {
     const instrumentation = this;
     return (original: Function) =>
       function patchedRequest(this: unknown, ...args: unknown[]) {
+        const previous = instrumentation._clientRequestArgs;
+        instrumentation._clientRequestArgs = args;
         const start = hrTime();
         try {
           return original.apply(this, args);
-        } catch (err: unknown) {
-          instrumentation._handleClientRequestError(start, args, err as Error);
-          throw err;
+        } catch (error) {
+          if (error instanceof Error) {
+            const duration =
+              hrTimeToMilliseconds(hrTimeDuration(start, hrTime())) / 1000;
+            // Preserve the application error even when its options contain throwing getters.
+            const attributes = safeExecuteInTheMiddle(
+              () => getClientErrorMetricAttributes(args, protocol, error),
+              () => {},
+              true
+            );
+            instrumentation._httpClientDurationHistogram.record(
+              duration,
+              attributes ?? { [ATTR_ERROR_TYPE]: error.name }
+            );
+          }
+          throw error;
+        } finally {
+          instrumentation._clientRequestArgs = previous;
         }
       };
   }
 
-  private _handleClientRequestError(
-    start: HrTime,
-    args: unknown[],
-    err: Error
-  ) {
-    const durationMs = hrTimeToMilliseconds(hrTimeDuration(start, hrTime()));
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const request = args[0] as any;
-    const method = (request.method ?? 'GET').toUpperCase();
-    const hostname = request.hostname ?? 'localhost';
-    const port = request.port ?? 80;
-    let oldMetricAttrs: Attributes | undefined;
-    let stableMetricAttrs: Attributes | undefined;
-    if (this._semconvStability & SemconvStability.OLD) {
-      const oldSpanAttrs: Attributes = {
-        [SEMATTRS_HTTP_METHOD]: method,
-        [SEMATTRS_NET_PEER_NAME]: hostname,
-      };
-      if (port !== undefined) oldSpanAttrs[SEMATTRS_NET_PEER_PORT] = port;
-
-      oldMetricAttrs = getOutgoingRequestMetricAttributes(oldSpanAttrs);
-    }
-
-    if (this._semconvStability & SemconvStability.STABLE) {
-      stableMetricAttrs = {
-        [ATTR_HTTP_REQUEST_METHOD]: method,
-        [ATTR_SERVER_ADDRESS]: hostname,
-        [ATTR_ERROR_TYPE]: err.name,
-      };
-      if (port !== undefined) stableMetricAttrs[ATTR_SERVER_PORT] = port;
-    }
-
-    this._recordClientDuration(durationMs, oldMetricAttrs, stableMetricAttrs);
-  }
-
-  init(): [InstrumentationNodeModuleDefinition] {
+  init(): InstrumentationNodeModuleDefinition[] {
     diagnostics_channel.subscribe(
       'http.server.request.start',
       this._httpServerRequestStart.bind(this)
@@ -282,29 +247,51 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
       this._httpClientResponseFinished.bind(this)
     );
 
-    return [this._getHttpInstrumentation()];
+    return [
+      this._getHttpInstrumentation('http'),
+      this._getHttpInstrumentation('https'),
+    ];
   }
 
-  private _getHttpInstrumentation() {
-    return new InstrumentationNodeModuleDefinition(
-      'http',
-      ['*'],
-      (moduleExports: Http): Http => {
-        this._wrap(
-          moduleExports.Server.prototype,
-          'emit',
-          this._getPatchServerEmit()
-        );
+  private _getHttpInstrumentation(moduleName: 'http' | 'https') {
+    type HttpModule = Http | Https;
+    let patched: HttpModule | undefined;
+    let namespace: HttpModule | undefined;
+    // import-in-the-middle exposes the named exports through a proxy. The
+    // default export is the same object returned by CommonJS require().
+    function syncNamedExports() {
+      if (!namespace || !patched) return;
+      for (const name of ['request', 'get'] as const) {
+        Object.defineProperty(namespace, name, { value: patched[name] });
+      }
+    }
 
-        this._wrap(moduleExports, 'request', this._wrapSyncClientError());
-        this._wrap(moduleExports, 'get', this._wrapSyncClientError());
+    return new InstrumentationNodeModuleDefinition(
+      moduleName,
+      ['*'],
+      (moduleExports: HttpModule & { default?: HttpModule }) => {
+        if (moduleExports.default) namespace = moduleExports;
+        if (!patched) {
+          patched = moduleExports.default ?? moduleExports;
+          this._wrap(
+            patched.Server.prototype,
+            'emit',
+            this._getPatchServerEmit()
+          );
+          const wrapRequest = this._wrapClientRequest(`${moduleName}:`);
+          this._wrap(patched, 'request', wrapRequest);
+          this._wrap(patched, 'get', wrapRequest);
+        }
+        syncNamedExports();
         return moduleExports;
       },
-      (moduleExports: Http) => {
-        if (moduleExports === undefined) return;
-        this._unwrap(moduleExports.Server.prototype, 'emit');
-        this._unwrap(moduleExports, 'request');
-        this._unwrap(moduleExports, 'get');
+      () => {
+        if (!patched) return;
+        this._unwrap(patched.Server.prototype, 'emit');
+        this._unwrap(patched, 'request');
+        this._unwrap(patched, 'get');
+        syncNamedExports();
+        patched = undefined;
       }
     );
   }
@@ -328,21 +315,14 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
           return original.apply(this, [event, ...args]);
         }
 
-        const span = spanDetails.span;
-
-        const rpcMetadata: RPCMetadata = {
-          type: RPCType.HTTP,
-          span,
-        };
-
-        return context.with(
-          setRPCMetadata(trace.setSpan(context.active(), span), rpcMetadata),
-          () => {
-            const request = args[0] as http.IncomingMessage;
-            context.bind(context.active(), request);
-            return original.apply(this, [event, ...args]);
-          }
-        );
+        return context.with(spanDetails.requestContext, () => {
+          context.bind(
+            spanDetails.requestContext,
+            args[0] as http.IncomingMessage
+          );
+          context.bind(spanDetails.requestContext, response);
+          return original.apply(this, [event, ...args]);
+        });
       };
     };
   }
@@ -358,6 +338,7 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
 
     const config = this.getConfig();
 
+    if (config.disableIncomingRequestInstrumentation) return;
     const ignoreIncomingRequestHook = config.ignoreIncomingRequestHook;
     if (ignoreIncomingRequestHook !== undefined) {
       if (
@@ -387,37 +368,33 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
     const spanAttributes = getIncomingRequestAttributes(
       request,
       {
-        serverName: config.serverName,
         hookAttributes,
-        semconvStability: this._semconvStability,
+        redactedQueryParamsServer: config.redactedQueryParamsServer,
         enableSyntheticSourceDetection:
           config.enableSyntheticSourceDetection || false,
       },
       this._diag
     );
 
+    Object.assign(
+      spanAttributes,
+      this._headerCapture.server.captureRequestHeaders(
+        (header) => request.headers[header]
+      )
+    );
+
     const spanOptions: SpanOptions = {
       kind: SpanKind.SERVER,
       attributes: spanAttributes,
     };
-    let oldMetricAttributes: Attributes | undefined;
-    let stableMetricAttributes: Attributes | undefined;
     const startTime = hrTime();
-    if (this._semconvStability & SemconvStability.OLD) {
-      oldMetricAttributes = getIncomingRequestMetricAttributes(spanAttributes);
-    }
-
-    if (this._semconvStability & SemconvStability.STABLE) {
-      stableMetricAttributes = {
-        [ATTR_HTTP_REQUEST_METHOD]: spanAttributes[ATTR_HTTP_REQUEST_METHOD],
-        [ATTR_URL_SCHEME]: spanAttributes[ATTR_URL_SCHEME],
-      };
-
-      // recommended if and only if one was sent, same as span recommendation
-      if (spanAttributes[ATTR_NETWORK_PROTOCOL_VERSION]) {
-        stableMetricAttributes[ATTR_NETWORK_PROTOCOL_VERSION] =
-          spanAttributes[ATTR_NETWORK_PROTOCOL_VERSION];
-      }
+    const metricAttributes: Attributes = {
+      [ATTR_HTTP_REQUEST_METHOD]: spanAttributes[ATTR_HTTP_REQUEST_METHOD],
+      [ATTR_URL_SCHEME]: spanAttributes[ATTR_URL_SCHEME],
+    };
+    if (spanAttributes[ATTR_NETWORK_PROTOCOL_VERSION]) {
+      metricAttributes[ATTR_NETWORK_PROTOCOL_VERSION] =
+        spanAttributes[ATTR_NETWORK_PROTOCOL_VERSION];
     }
 
     const headers = request.headers;
@@ -425,34 +402,30 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
 
     const ctx = propagation.extract(ROOT_CONTEXT, headers);
     const span = this._startHttpSpan(method, spanOptions, ctx);
-    response[INSTRUMENTATION_SYMBOL] = {
+    const requestContext = setRPCMetadata(trace.setSpan(ctx, span), {
+      type: RPCType.HTTP,
+      span,
+    });
+    const details = {
       span,
       spanKind: SpanKind.SERVER,
       startTime,
-      oldMetricAttributes,
-      stableMetricAttributes,
+      metricAttributes,
+      requestContext,
     };
-
-    response.on(errorMonitor, (err: Err) => {
-      const spanDetails = response[INSTRUMENTATION_SYMBOL];
-      if (spanDetails?.span === undefined) {
-        return;
+    response[INSTRUMENTATION_SYMBOL] = details;
+    response.once(errorMonitor, (error: Error) =>
+      this._endWithError(response, error)
+    );
+    // Node omits http.server.response.finish when the connection closes early.
+    response.once('close', () => {
+      if (response[INSTRUMENTATION_SYMBOL]) {
+        this._onServerResponseFinish(request, response, details);
       }
-      if (!spanDetails.stableMetricAttributes) {
-        spanDetails.stableMetricAttributes = {};
-      }
-      spanDetails.stableMetricAttributes[ATTR_ERROR_TYPE] = err.name;
-      setSpanWithError(spanDetails.span, err, this._semconvStability);
-      this._closeHttpSpan(response);
     });
 
     this._callRequestHook(span, request);
     this._callResponseHook(span, response);
-
-    this._headerCapture.server.captureRequestHeaders(
-      span,
-      (header) => request.headers[header]
-    );
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -466,7 +439,7 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
 
     if (spanDetails?.span !== undefined) {
       const request = message.request as http.IncomingMessage;
-      this._onServerResponseFinish(request, response, spanDetails.span);
+      this._onServerResponseFinish(request, response, spanDetails);
     }
   }
 
@@ -476,6 +449,8 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
       return;
     }
 
+    const args = this._clientRequestArgs;
+    this._clientRequestArgs = undefined;
     const parentContext = context.active();
 
     if (isTracingSuppressed(parentContext)) {
@@ -485,6 +460,7 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
     const request = message.request as TracedClientRequest;
 
     const config = this.getConfig();
+    if (config.disableOutgoingRequestInstrumentation) return;
     const ignoreOutgoingRequestHook = config.ignoreOutgoingRequestHook;
     if (ignoreOutgoingRequestHook !== undefined) {
       if (
@@ -503,7 +479,12 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
     }
     const attributes = getOutgoingRequestAttributes(
       request,
-      this._semconvStability,
+      args &&
+        safeExecuteInTheMiddle(
+          () => getClientRequestOptions(args),
+          () => {},
+          true
+        ),
       config.redactedQueryParams,
       config.enableSyntheticSourceDetection || false
     );
@@ -516,33 +497,19 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
       Object.assign(attributes, hookAttributes);
     }
 
-    // here attributes related to metrics
     const startTime = hrTime();
-    let oldMetricAttributes: Attributes | undefined;
-    let stableMetricAttributes: Attributes | undefined;
-    if (this._semconvStability & SemconvStability.OLD) {
-      oldMetricAttributes = getOutgoingRequestMetricAttributes(attributes);
+    const metricAttributes: Attributes = {
+      [ATTR_HTTP_REQUEST_METHOD]: attributes[ATTR_HTTP_REQUEST_METHOD],
+      [ATTR_SERVER_ADDRESS]: attributes[ATTR_SERVER_ADDRESS],
+      [ATTR_SERVER_PORT]: attributes[ATTR_SERVER_PORT],
+    };
+    if (attributes[ATTR_HTTP_RESPONSE_STATUS_CODE]) {
+      metricAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE] =
+        attributes[ATTR_HTTP_RESPONSE_STATUS_CODE];
     }
-
-    if (this._semconvStability & SemconvStability.STABLE) {
-      // request method, server address, and server port are both required span attributes
-      stableMetricAttributes = {
-        [ATTR_HTTP_REQUEST_METHOD]: attributes[ATTR_HTTP_REQUEST_METHOD],
-        [ATTR_SERVER_ADDRESS]: attributes[ATTR_SERVER_ADDRESS],
-        [ATTR_SERVER_PORT]: attributes[ATTR_SERVER_PORT],
-      };
-
-      // required if and only if one was sent, same as span requirement
-      if (attributes[ATTR_HTTP_RESPONSE_STATUS_CODE]) {
-        stableMetricAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE] =
-          attributes[ATTR_HTTP_RESPONSE_STATUS_CODE];
-      }
-
-      // recommended if and only if one was sent, same as span recommendation
-      if (attributes[ATTR_NETWORK_PROTOCOL_VERSION]) {
-        stableMetricAttributes[ATTR_NETWORK_PROTOCOL_VERSION] =
-          attributes[ATTR_NETWORK_PROTOCOL_VERSION];
-      }
+    if (attributes[ATTR_NETWORK_PROTOCOL_VERSION]) {
+      metricAttributes[ATTR_NETWORK_PROTOCOL_VERSION] =
+        attributes[ATTR_NETWORK_PROTOCOL_VERSION];
     }
 
     const spanOptions: SpanOptions = {
@@ -562,11 +529,13 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
       span,
       spanKind: SpanKind.CLIENT,
       startTime,
-      oldMetricAttributes,
-      stableMetricAttributes,
+      metricAttributes,
     };
 
-    request.on('close', () => this._closeHttpSpan(request));
+    request.once('close', () => {
+      if (!request[INSTRUMENTATION_SYMBOL]?.responseReceived)
+        this._closeHttpSpan(request);
+    });
 
     const requestContext = trace.setSpan(parentContext, span);
     context.bind(parentContext, request);
@@ -584,17 +553,7 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
       return;
     }
     const request = message.request as TracedClientRequest;
-    const spanDetails = request[INSTRUMENTATION_SYMBOL];
-
-    if (spanDetails?.span === undefined) {
-      return;
-    }
-    if (!spanDetails.stableMetricAttributes) {
-      spanDetails.stableMetricAttributes = {};
-    }
-    spanDetails.stableMetricAttributes[ATTR_ERROR_TYPE] = message.error.name;
-    setSpanWithError(spanDetails.span, message.error, this._semconvStability);
-    this._closeHttpSpan(request);
+    this._endWithError(request, message.error);
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -611,110 +570,67 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
 
     const span = spanDetails.span;
     const response = message.response as http.IncomingMessage;
+    // This channel fires at headers. The IncomingMessage owns completion from here.
+    spanDetails.responseReceived = true;
 
-    const attributes = getOutgoingRequestAttributesOnResponse(
-      req,
-      response,
-      this._semconvStability,
-      this.getConfig().redactedQueryParams
-    );
-
-    let status: SpanStatus;
-
-    if (response.destroyed && !response.complete) {
-      status = { code: SpanStatusCode.ERROR };
-    } else {
-      // behaves same for new and old semconv
-      status = {
-        code: parseResponseStatus(400, response.statusCode),
-      };
-    }
-
-    span.setStatus(status);
+    const attributes = getOutgoingResponseMetricAttributes(response);
+    Object.assign(spanDetails.metricAttributes, attributes);
     span.setAttributes(attributes);
-
-    if (this._semconvStability & SemconvStability.OLD) {
-      const currentOldAttributes = spanDetails.oldMetricAttributes;
-
-      spanDetails.oldMetricAttributes = Object.assign(
-        currentOldAttributes ?? {},
-        getOutgoingRequestMetricAttributesOnResponse(attributes)
-      );
+    if (response.socket) {
+      span.setAttributes({
+        [ATTR_NETWORK_PEER_ADDRESS]: response.socket.remoteAddress,
+        [ATTR_NETWORK_PEER_PORT]: response.socket.remotePort,
+      });
     }
-
-    if (this._semconvStability & SemconvStability.STABLE) {
-      const currentStableAttributes = spanDetails.stableMetricAttributes;
-
-      spanDetails.stableMetricAttributes = Object.assign(
-        currentStableAttributes ?? {},
-        getOutgoingStableRequestMetricAttributesOnResponse(attributes)
-      );
-    }
-
     this._callResponseHook(span, response);
-    this._headerCapture.client.captureRequestHeaders(span, (header) =>
-      req.getHeader(header)
+    span.setAttributes(
+      this._headerCapture.client.captureRequestHeaders((header) =>
+        req.getHeader(header)
+      )
+    );
+    span.setAttributes(
+      this._headerCapture.client.captureResponseHeaders(
+        (header) => response.headers[header]
+      )
     );
 
-    this._headerCapture.client.captureResponseHeaders(
-      span,
-      (header) => response.headers[header]
+    context.bind(context.active(), response);
+    response.once(errorMonitor, (error: Error) =>
+      this._endWithError(req, error)
     );
-
-    const applyCustomAttributesOnSpan =
-      this.getConfig().applyCustomAttributesOnSpan;
-    if (applyCustomAttributesOnSpan !== undefined) {
-      safeExecuteInTheMiddle(
-        () => applyCustomAttributesOnSpan(span, req, response),
-        () => {},
-        true
-      );
-    }
-
-    this._closeHttpSpan(req);
+    response.once('end', () => {
+      if (!req[INSTRUMENTATION_SYMBOL]) return;
+      span.setStatus({
+        code: parseResponseStatus(SpanKind.CLIENT, response.statusCode),
+      });
+      this._applyCustomAttributes(span, req, response);
+      this._closeHttpSpan(req);
+    });
+    response.once('close', () => this._closeHttpSpan(req));
   }
 
   private _onServerResponseFinish(
     request: http.IncomingMessage,
     response: TracedServerResponse,
-    span: Span
+    spanDetails: SpanDetails & { requestContext: Context }
   ) {
-    if (!this.isEnabled()) {
-      return;
-    }
+    const { span, metricAttributes } = spanDetails;
     const attributes = getIncomingRequestAttributesOnResponse(
-      request,
       response,
-      this._semconvStability
+      spanDetails.requestContext
     );
-
-    const spanDetails = response[INSTRUMENTATION_SYMBOL];
-    if (spanDetails) {
-      if (this._semconvStability & SemconvStability.OLD) {
-        const currentOldAttributes = spanDetails.oldMetricAttributes;
-
-        spanDetails.oldMetricAttributes = Object.assign(
-          currentOldAttributes ?? {},
-          getIncomingRequestMetricAttributesOnResponse(attributes)
-        );
-      }
-
-      if (this._semconvStability & SemconvStability.STABLE) {
-        const currentStableAttributes = spanDetails.stableMetricAttributes;
-
-        spanDetails.stableMetricAttributes = Object.assign(
-          currentStableAttributes ?? {},
-          getIncomingStableRequestMetricAttributesOnResponse(attributes)
-        );
-      }
-    }
-
-    this._headerCapture.server.captureResponseHeaders(span, (header) =>
-      response.getHeader(header)
+    if (!response.writableFinished)
+      attributes[ATTR_ERROR_TYPE] ??= 'ERR_STREAM_PREMATURE_CLOSE';
+    Object.assign(metricAttributes, attributes);
+    span.setAttributes(
+      this._headerCapture.server.captureResponseHeaders((header) =>
+        response.getHeader(header)
+      )
     );
-
     span.setAttributes(attributes).setStatus({
-      code: parseResponseStatus(500, response.statusCode),
+      code: response.writableFinished
+        ? parseResponseStatus(SpanKind.SERVER, response.statusCode)
+        : SpanStatusCode.ERROR,
     });
 
     const route = attributes[ATTR_HTTP_ROUTE];
@@ -722,6 +638,15 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
       span.updateName(`${request.method || 'GET'} ${route}`);
     }
 
+    this._applyCustomAttributes(span, request, response);
+    this._closeHttpSpan(response);
+  }
+
+  private _applyCustomAttributes(
+    span: Span,
+    request: http.ClientRequest | http.IncomingMessage,
+    response: http.IncomingMessage | http.ServerResponse
+  ) {
     const applyCustomAttributesOnSpan =
       this.getConfig().applyCustomAttributesOnSpan;
     if (applyCustomAttributesOnSpan !== undefined) {
@@ -731,8 +656,14 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
         true
       );
     }
+  }
 
-    this._closeHttpSpan(response);
+  private _endWithError(traced: WithInstrumentation, error: Error) {
+    const details = traced[INSTRUMENTATION_SYMBOL];
+    if (!details) return;
+    details.metricAttributes[ATTR_ERROR_TYPE] = error.name;
+    setSpanWithError(details.span, error);
+    this._closeHttpSpan(traced);
   }
 
   private _startHttpSpan(
@@ -769,37 +700,16 @@ export class HttpDcInstrumentation extends InstrumentationBase<HttpDcInstrumenta
       return;
     }
 
-    spanDetails.span?.end();
-
-    const { startTime, oldMetricAttributes, stableMetricAttributes, spanKind } =
-      spanDetails;
-
-    if (
-      startTime === undefined ||
-      spanKind === undefined ||
-      (oldMetricAttributes === undefined &&
-        stableMetricAttributes === undefined)
-    ) {
-      delete traced[INSTRUMENTATION_SYMBOL];
-      return;
-    }
-    // Record metrics
-    const duration = hrTimeToMilliseconds(hrTimeDuration(startTime, hrTime()));
-    if (spanKind === SpanKind.SERVER) {
-      this._recordServerDuration(
-        duration,
-        oldMetricAttributes,
-        stableMetricAttributes
-      );
-    } else if (spanKind === SpanKind.CLIENT) {
-      this._recordClientDuration(
-        duration,
-        oldMetricAttributes,
-        stableMetricAttributes
-      );
-    }
-
     delete traced[INSTRUMENTATION_SYMBOL];
+    const { span, spanKind, startTime, metricAttributes } = spanDetails;
+    span.end();
+    const duration =
+      hrTimeToMilliseconds(hrTimeDuration(startTime, hrTime())) / 1000;
+    const histogram =
+      spanKind === SpanKind.SERVER
+        ? this._httpServerDurationHistogram
+        : this._httpClientDurationHistogram;
+    histogram.record(duration, metricAttributes);
   }
 
   private _callResponseHook(
