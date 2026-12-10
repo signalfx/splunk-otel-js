@@ -27,6 +27,7 @@ import { it } from 'node:test';
 import { start, stop } from '../../src';
 import { loadExtension } from '../../src/profiling';
 import { SigprofProfilingContextManager } from '../../src/profiling/SigprofProfilingContextManager';
+import { sampleAsyncAttachment } from './async_attachment';
 import { calibrateIntegerWork } from './integer_workload';
 import { assertFunctionSamples, assertIds } from './signal_sampling_assertions';
 import type { CpuProfile } from '../../src/profiling/types';
@@ -224,7 +225,17 @@ it(
       assertFunctionSamples(continuous, 'unselectedWork', unselectedIds);
       for (const sample of filtered) assertIds(sample, selectedIds);
     }
+    const attached = await sampleAsyncAttachment(busyWork);
     await stop();
+    const continuous = continuousProfiles.flatMap((p) => p.stacktraces);
+    await t.test(
+      'keeps an asynchronously attached span out of exported caller samples',
+      () => {
+        assertFunctionSamples(continuous, 'attachedChildWork', attached);
+        assertFunctionSamples(continuous, 'callerWhileChildPending');
+        assertFunctionSamples(continuous, 'callerAfterChildDisposal');
+      }
+    );
     process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER = 'v8_interrupt';
     const diagnostic = t.mock.method(diag, 'error', () => {});
     assert.strictEqual(loadExtension(), undefined);
