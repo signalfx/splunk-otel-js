@@ -16,21 +16,13 @@
 import { strict as assert } from 'assert';
 import { QueryResult } from 'neo4j-driver';
 import { ReadableSpan } from '@opentelemetry/sdk-trace';
-import {
-  ATTR_DB_NAME,
-  ATTR_DB_SYSTEM,
-  ATTR_DB_USER,
-  ATTR_NET_PEER_NAME,
-  ATTR_NET_PEER_PORT,
-  ATTR_NET_TRANSPORT,
-} from '../../../../src/instrumentations/external/neo4j/semconv';
 import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
 
 export const normalizeResponse = (response: QueryResult) => {
   return JSON.stringify(
     response.records.map((r) => {
       const record = r.toObject();
-      const normalized = {};
+      const normalized: Record<string, unknown> = {};
 
       for (const k in record) {
         const node = record[k];
@@ -45,13 +37,23 @@ export const normalizeResponse = (response: QueryResult) => {
   );
 };
 
-export const assertSpan = (span: ReadableSpan) => {
+export const assertSpan = (span: ReadableSpan, completed = true) => {
   assert.strictEqual(span.kind, SpanKind.CLIENT);
   assert.strictEqual(span.status.code, SpanStatusCode.UNSET);
-  assert.strictEqual(span.attributes[ATTR_DB_SYSTEM], 'neo4j');
-  assert.strictEqual(span.attributes[ATTR_DB_NAME], 'neo4j');
-  assert.strictEqual(span.attributes[ATTR_DB_USER], 'neo4j');
-  assert.strictEqual(span.attributes[ATTR_NET_PEER_NAME], 'localhost');
-  assert.strictEqual(span.attributes[ATTR_NET_PEER_PORT], 11011);
-  assert.strictEqual(span.attributes[ATTR_NET_TRANSPORT], 'IP.TCP');
+  assert.strictEqual(span.attributes['db.system.name'], 'neo4j');
+  if (completed) assert.strictEqual(span.attributes['db.namespace'], 'neo4j');
+  assert.strictEqual(span.attributes['server.address'], 'localhost');
+  assert.strictEqual(span.attributes['server.port'], 11011);
+  assert.strictEqual(span.attributes['network.transport'], 'tcp');
+  for (const key of [
+    'db.system',
+    'db.name',
+    'db.user',
+    'db.operation',
+    'db.statement',
+    'net.peer.name',
+    'net.peer.port',
+    'net.transport',
+  ])
+    assert.ok(!(key in span.attributes), key);
 };

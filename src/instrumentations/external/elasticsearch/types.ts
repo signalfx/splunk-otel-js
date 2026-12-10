@@ -35,7 +35,7 @@ export interface ElasticsearchInstrumentationConfig extends InstrumentationConfi
    */
   suppressInternalInstrumentation?: boolean;
 
-  /** Custom serializer function for the db.statement tag */
+  /** Opt in to db.query.text by returning sanitized query text. Receives the client method, parameters and request options. */
   dbStatementSerializer?: DbStatementSerializer;
 
   /** hook for adding custom attributes using the response payload */

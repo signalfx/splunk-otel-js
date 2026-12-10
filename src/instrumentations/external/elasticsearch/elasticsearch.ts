@@ -13,7 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { diag, context, trace, Span } from '@opentelemetry/api';
+import {
+  Attributes,
+  diag,
+  context,
+  trace,
+  Span,
+  Histogram,
+} from '@opentelemetry/api';
 import { suppressTracing } from '@opentelemetry/core';
 import type * as elasticsearch from '@elastic/elasticsearch';
 import { ElasticsearchInstrumentationConfig } from './types';
@@ -22,27 +29,31 @@ import {
   InstrumentationModuleDefinition,
   InstrumentationNodeModuleDefinition,
   InstrumentationNodeModuleFile,
+  safeExecuteInTheMiddle,
 } from '@opentelemetry/instrumentation';
 import { VERSION } from '../../../version';
-import { SemanticAttributes } from '@opentelemetry/semantic-conventions';
 import {
-  startSpan,
-  onError,
-  onResponse,
-  defaultDbStatementSerializer,
+  ATTR_DB_QUERY_TEXT,
+  ATTR_DB_SYSTEM_NAME,
+} from '@opentelemetry/semantic-conventions';
+import {
+  createDbDurationHistogram,
+  DatabaseOperation,
+} from '../database-operation';
+import {
+  configuredServers,
+  endpointName,
+  getOperationAttributes,
+  getResponseAttributes,
   normalizeArguments,
-  getIndexName,
 } from './utils';
 import { ELASTICSEARCH_API_FILES } from './helpers';
-
-enum AttributeNames {
-  ELASTICSEARCH_INDICES = 'elasticsearch.request.indices',
-}
 
 export class ElasticsearchInstrumentation extends InstrumentationBase<ElasticsearchInstrumentationConfig> {
   static readonly component = '@elastic/elasticsearch';
 
-  private _isEnabled = false;
+  declare private duration: Histogram;
+  private readonly serverAttributes = new WeakMap<object, Attributes>();
   private moduleVersion?: string;
 
   constructor(config: ElasticsearchInstrumentationConfig = {}) {
@@ -51,6 +62,10 @@ export class ElasticsearchInstrumentation extends InstrumentationBase<Elasticsea
       VERSION,
       config
     );
+  }
+
+  protected override _updateMetricInstruments() {
+    this.duration = createDbDurationHistogram(this.meter);
   }
 
   protected init(): InstrumentationModuleDefinition {
@@ -64,7 +79,6 @@ export class ElasticsearchInstrumentation extends InstrumentationBase<Elasticsea
               `elasticsearch instrumentation: patch elasticsearch ${operationClassName}.`
             );
             this.moduleVersion = moduleVersion;
-            this._isEnabled = true;
 
             const modulePrototypeKeys = Object.keys(moduleExports.prototype);
             if (modulePrototypeKeys.length > 0) {
@@ -88,29 +102,70 @@ export class ElasticsearchInstrumentation extends InstrumentationBase<Elasticsea
           },
           (moduleExports) => {
             diag.debug(`elasticsearch instrumentation: unpatch elasticsearch.`);
-            this._isEnabled = false;
 
             const modulePrototypeKeys = Object.keys(moduleExports.prototype);
             if (modulePrototypeKeys.length > 0) {
               modulePrototypeKeys.forEach((functionName) => {
                 this._unwrap(moduleExports.prototype, functionName);
               });
-            } else {
-              // Unable to unwrap function for versions <= 7.9.0. Using _isEnabled flag instead.
             }
           }
         )
     );
 
-    const module = new InstrumentationNodeModuleDefinition(
-      ElasticsearchInstrumentation.component,
-      ['*'],
-      undefined,
-      undefined,
-      apiModuleFiles
+    // The client seeds the pool from its configuration before discovering or selecting
+    // nodes. Older API namespaces expose only the selected connection on the response.
+    const poolFiles = [
+      'lib/pool/BaseConnectionPool.js',
+      'lib/ConnectionPool.js',
+    ].map(
+      (path) =>
+        new InstrumentationNodeModuleFile(
+          `@elastic/elasticsearch/${path}`,
+          ['>=5 <8'],
+          (Pool) => {
+            const instrumentation = this;
+            this._wrap(
+              Pool.prototype,
+              'addConnection',
+              (original) =>
+                function (
+                  this: {
+                    connections:
+                      | elasticsearch.Connection[]
+                      | Map<string, elasticsearch.Connection>;
+                  },
+                  ...args: Parameters<typeof original>
+                ) {
+                  const initial =
+                    (this.connections instanceof Map
+                      ? this.connections.size
+                      : this.connections.length) === 0;
+                  const result = original.apply(this, args);
+                  if (initial) {
+                    const connections = Array.from(this.connections.values());
+                    const attrs = configuredServers(
+                      connections.map((c) => c.url)
+                    );
+                    instrumentation.serverAttributes.set(this, attrs);
+                    for (const connection of connections)
+                      instrumentation.serverAttributes.set(connection, attrs);
+                  }
+                  return result;
+                }
+            );
+            return Pool;
+          },
+          (Pool) => this._unwrap(Pool.prototype, 'addConnection')
+        )
     );
-
-    return module;
+    return new InstrumentationNodeModuleDefinition(
+      ElasticsearchInstrumentation.component,
+      ['>=5 <8'],
+      undefined,
+      undefined,
+      [...apiModuleFiles, ...poolFiles]
+    );
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -131,8 +186,11 @@ export class ElasticsearchInstrumentation extends InstrumentationBase<Elasticsea
   private wrappedApiRequest(apiClassName: string, functionName: string) {
     return (original: Function) => {
       const instrumentation = this;
-      return function (this: unknown, ...args: unknown[]) {
-        if (!instrumentation._isEnabled) {
+      return function (
+        this: { transport?: elasticsearch.Transport },
+        ...args: unknown[]
+      ) {
+        if (!instrumentation.isEnabled()) {
           return original.apply(this, args);
         }
 
@@ -141,54 +199,110 @@ export class ElasticsearchInstrumentation extends InstrumentationBase<Elasticsea
           args[1],
           args[2]
         );
-        const operation = `${apiClassName}.${functionName}`;
-        const span = startSpan({
-          tracer: instrumentation.tracer,
-          attributes: {
-            [SemanticAttributes.DB_OPERATION]: operation,
-            [AttributeNames.ELASTICSEARCH_INDICES]: getIndexName(params),
-            [SemanticAttributes.DB_STATEMENT]: (
-              instrumentation._config.dbStatementSerializer ||
-              defaultDbStatementSerializer
-            )(operation, params, options),
-          },
-        });
+        const endpoint = endpointName(apiClassName, functionName);
+        const pool = this?.transport?.connectionPool;
+        const attributes: Attributes = {
+          [ATTR_DB_SYSTEM_NAME]: 'elasticsearch',
+          ...(pool && instrumentation.serverAttributes.get(pool)),
+          ...getOperationAttributes(endpoint, params),
+        };
+        const { dbStatementSerializer, responseHook } =
+          instrumentation.getConfig();
+        if (dbStatementSerializer) {
+          const text = safeExecuteInTheMiddle(
+            () =>
+              dbStatementSerializer(
+                `${apiClassName}.${functionName}`,
+                params,
+                options
+              ),
+            (e) => {
+              if (e)
+                diag.error(
+                  'elasticsearch instrumentation: dbStatementSerializer error',
+                  e
+                );
+            },
+            true
+          );
+          if (typeof text === 'string')
+            attributes[ATTR_DB_QUERY_TEXT] = text.slice(0, 16384);
+        }
+        const operation = new DatabaseOperation(
+          instrumentation.tracer,
+          instrumentation.duration,
+          attributes
+        );
+        const { span } = operation;
         instrumentation._addModuleVersionIfNeeded(span);
 
-        if (originalCallback) {
-          const wrappedCallback = function (
-            this: unknown,
-            err: Error,
-            result: elasticsearch.ApiResponse
-          ) {
-            if (err) {
-              onError(span, err);
-            } else {
-              onResponse(span, result, instrumentation._config.responseHook);
-            }
-
-            return originalCallback.call(this, err, result);
+        function finish(
+          err?: Error | null,
+          result?: elasticsearch.ApiResponse
+        ) {
+          const response =
+            result ??
+            (err as { meta?: elasticsearch.ApiResponse } | undefined)?.meta;
+          const connection = response?.meta?.connection;
+          const responseAttributes = {
+            ...(connection && instrumentation.serverAttributes.get(connection)),
+            ...safeExecuteInTheMiddle(
+              () => getResponseAttributes(response, params, endpoint),
+              (e) => {
+                if (e)
+                  diag.debug(
+                    'Could not read Elasticsearch response attributes',
+                    e
+                  );
+              },
+              true
+            ),
           };
-
-          return instrumentation._callOriginalFunction(span, () =>
-            original.call(this, params, options, wrappedCallback)
+          operation.end(
+            responseAttributes,
+            err ?? undefined,
+            !err && responseHook && result
+              ? () =>
+                  safeExecuteInTheMiddle(
+                    () => responseHook(span, result),
+                    (e) => {
+                      if (e)
+                        diag.error(
+                          'elasticsearch instrumentation: responseHook error',
+                          e
+                        );
+                    },
+                    true
+                  )
+              : undefined
           );
-        } else {
+        }
+
+        try {
+          if (originalCallback) {
+            const wrappedCallback = function (
+              this: unknown,
+              err: Error,
+              result: elasticsearch.ApiResponse
+            ) {
+              finish(err, result);
+              return originalCallback.call(this, err, result);
+            };
+            return instrumentation._callOriginalFunction(span, () =>
+              original.call(this, params, options, wrappedCallback)
+            );
+          }
           const promise = instrumentation._callOriginalFunction(span, () =>
             original.apply(this, args)
           );
           promise.then(
-            (result: elasticsearch.ApiResponse) => {
-              onResponse(span, result, instrumentation._config.responseHook);
-              return result;
-            },
-            (err: Error) => {
-              onError(span, err);
-              return err;
-            }
+            (result: elasticsearch.ApiResponse) => finish(undefined, result),
+            (err: Error) => finish(err)
           );
-
           return promise;
+        } catch (error) {
+          operation.end({}, error);
+          throw error;
         }
       };
     };
