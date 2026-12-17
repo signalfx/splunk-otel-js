@@ -17,7 +17,6 @@
 import * as api from '@opentelemetry/api';
 import * as utils from './utils';
 import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
-import { OTLPMetricExporter as OTLPGrpcMetricExporter } from '@opentelemetry/exporter-metrics-otlp-grpc';
 import { OTLPMetricExporter as OTLPHttpProtoMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
 import { _setDefaultOptions } from '../src/metrics';
 import { ConsoleMetricExporter } from '../src/metrics/ConsoleMetricExporter';
@@ -81,22 +80,24 @@ describe('metrics options', () => {
       const options = _setDefaultOptions();
       assert.throws(() => {
         options.metricReaderFactory(options);
-      }, /Metrics: expected OTLP protocol/);
+      }, /Unsupported OTLP metrics protocol "http\/json"/);
     });
 
-    it('is possible to use OTEL_EXPORTER_OTLP_PROTOCOL', () => {
+    it('rejects gRPC selected through the shared OTLP protocol', () => {
       process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'grpc';
       const options = _setDefaultOptions();
-      const [reader] = options.metricReaderFactory(options);
-      assert(reader['_exporter'] instanceof OTLPGrpcMetricExporter);
+      assert.throws(
+        () => options.metricReaderFactory(options),
+        /Unsupported OTLP metrics protocol "grpc"/
+      );
     });
 
     it('prefers OTEL_EXPORTER_OTLP_METRICS_PROTOCOL over OTEL_EXPORTER_OTLP_PROTOCOL', () => {
-      process.env.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL = 'grpc';
-      process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'http/protobuf';
+      process.env.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL = 'http/protobuf';
+      process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'grpc';
       const options = _setDefaultOptions();
       const [reader] = options.metricReaderFactory(options);
-      assert(reader['_exporter'] instanceof OTLPGrpcMetricExporter);
+      assert(reader['_exporter'] instanceof OTLPHttpProtoMetricExporter);
     });
 
     it('is possible to use OTEL_EXPORTER_OTLP_ENDPOINT', () => {
@@ -115,22 +116,15 @@ describe('metrics options', () => {
   describe('Splunk Realm', () => {
     beforeEach(utils.cleanEnvironment);
 
-    it('warns when specifying an invalid protocol for realm transport and defaults to HTTP', () => {
+    it('rejects gRPC even when a realm is configured', () => {
       process.env.SPLUNK_REALM = 'us0';
       process.env.SPLUNK_ACCESS_TOKEN = 'abc';
       process.env.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL = 'grpc';
-
       const options = _setDefaultOptions();
-      const [reader] = options.metricReaderFactory(options);
-      const exporter = reader['_exporter'];
-
-      assert(exporter instanceof OTLPHttpProtoMetricExporter);
-      assert.deepStrictEqual(
-        utils.exporterUrl(exporter),
-        'https://ingest.us0.observability.splunkcloud.com/v2/datapoint/otlp'
+      assert.throws(
+        () => options.metricReaderFactory(options),
+        /Unsupported OTLP metrics protocol "grpc".*http\/protobuf/
       );
-      const msg = `OTLP metric exporter: defaulting protocol to 'http/protobuf' instead of 'grpc' due to realm being defined.`;
-      assert.equal(logger.warn.mock.calls[0].arguments[0], msg);
     });
 
     it('throws when realm is set without an access token', () => {

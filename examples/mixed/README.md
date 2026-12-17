@@ -9,8 +9,8 @@ This example showcases a more extensive integration with OpenTelemetry(OTel):
 By default it requires OTel Collector to be running with OTLP reciever open on `localhost:4318`.
 
 ```shell
-# Exposing ports for OTLP/gRPC and OTLP/HTTP from collector
-docker run --name otel-collector -d -p 4317:4317 -p 4318:4318 otel/opentelemetry-collector
+# Expose the collector's OTLP/HTTP port
+docker run --name otel-collector -d -p 4318:4318 otel/opentelemetry-collector
 npm start
 ```
 

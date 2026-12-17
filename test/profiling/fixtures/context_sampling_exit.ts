@@ -40,7 +40,7 @@ manager
     await Promise.resolve();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     (function hookFreeBusyWork() {
-      spinForSampling(100);
+      spinForSampling(process.platform === 'win32' ? 200 : 100);
     })();
 
     const profile = extension.collect(handle);

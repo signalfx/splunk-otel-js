@@ -15,9 +15,10 @@
  */
 
 import * as util from 'util';
-import * as logsAPI from '@opentelemetry/api-logs';
-import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
-import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base';
+import { logs, SeverityNumber } from '@opentelemetry/api';
+import { OTLPLogExporter as JsonLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
+import { OTLPLogExporter as ProtobufLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
+import { OTLPExporterBase } from '@opentelemetry/otlp-exporter-base';
 import { Resource, resourceFromAttributes } from '@opentelemetry/resources';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import {
@@ -26,6 +27,7 @@ import {
   LogRecordProcessor,
   ConsoleLogRecordExporter,
   SimpleLogRecordProcessor,
+  type LoggerConfigurator,
 } from '@opentelemetry/sdk-logs';
 
 import {
@@ -34,23 +36,59 @@ import {
   ensureResourcePath,
   findAttribute,
   resolveOtlpExporterUrl,
+  getOtlpHttpProtocol,
 } from '../utils';
 import {
   configGetResource,
+  getBatchProcessorOptions,
   getConfigLogger,
-  getConfigNumber,
+  getConfigLimit,
   getNonEmptyConfigVar,
+  hasDeclarativeConfig,
 } from '../configuration';
 import { getDetectedResource } from '../resource';
+import {
+  DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT,
+  DEFAULT_COUNT_LIMIT,
+} from '../defaults';
 import { recordEffectiveState } from '../opamp/effective-state';
 import type { LoggingOptions, StartLoggingOptions } from './types';
 import type {
-  LogRecordExporter as ConfigLogRecordExporter,
-  NameStringValuePair,
-} from '../configuration/schema';
+  ExperimentalLoggerConfigConfigModel as ExperimentalLoggerConfig,
+  LogRecordExporterConfigModel as ConfigLogRecordExporter,
+} from '@opentelemetry/sdk-config';
+import {
+  configuredHttpExportDelegate,
+  logTransport,
+} from '../configuration/otlp';
+import { wildcardPattern } from '../configuration/convert';
 import type { LogRecordExporter as SdkLogRecordExporter } from '@opentelemetry/sdk-logs';
 
 export type { LoggingOptions, StartLoggingOptions };
+
+function configuredLoggers(): LoggerConfigurator | undefined {
+  const config = getConfigLogger()?.['logger_configurator/development'];
+  if (!config) return undefined;
+  const rules = config.loggers?.map((rule) => ({
+    pattern: wildcardPattern(rule.name),
+    settings: rule.config,
+  }));
+  return ({ name }) => {
+    const settings: ExperimentalLoggerConfig =
+      rules?.find((rule) => rule.pattern.test(name))?.settings ??
+      config.default_config ??
+      {};
+    return {
+      enabled: settings.enabled ?? true,
+      minimumSeverity: settings.minimum_severity
+        ? SeverityNumber[
+            settings.minimum_severity.toUpperCase() as keyof typeof SeverityNumber
+          ]
+        : SeverityNumber.UNSPECIFIED,
+      traceBased: settings.trace_based ?? false,
+    };
+  };
+}
 
 export function startLogging(options: LoggingOptions) {
   let processors = options.logRecordProcessorFactory(options);
@@ -62,22 +100,29 @@ export function startLogging(options: LoggingOptions) {
   const loggerProvider = new LoggerProvider({
     resource: options.resource,
     processors,
+    loggerConfigurator: configuredLoggers(),
     logRecordLimits: {
-      attributeCountLimit: getConfigNumber(
-        'OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT',
-        getConfigNumber('OTEL_ATTRIBUTE_COUNT_LIMIT', 128)
+      attributeCountLimit: getConfigLimit(
+        ['OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT', 'OTEL_ATTRIBUTE_COUNT_LIMIT'],
+        DEFAULT_COUNT_LIMIT
       ),
-      attributeValueLengthLimit: getConfigNumber(
-        'OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT',
-        getConfigNumber('OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT', 12000)
+      attributeValueLengthLimit: getConfigLimit(
+        [
+          'OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT',
+          'OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT',
+        ],
+        hasDeclarativeConfig() ? Infinity : DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT
       ),
     },
   });
 
-  logsAPI.logs.setGlobalLoggerProvider(loggerProvider);
+  logs.setGlobalLoggerProvider(loggerProvider);
 
   return {
     stop: () => {
+      if (logs.getLoggerProvider() === loggerProvider) {
+        logs.disable();
+      }
       return loggerProvider.shutdown();
     },
   };
@@ -137,6 +182,10 @@ function createExporters(options: LoggingOptions) {
   return logExporters.flatMap((type) => {
     switch (type) {
       case 'otlp': {
+        const Exporter =
+          getOtlpHttpProtocol('LOGS') === 'http/json'
+            ? JsonLogExporter
+            : ProtobufLogExporter;
         const url = ensureResourcePath(options.endpoint, '/v1/logs');
         // Record the final logs endpoint the exporter will actually use
         // (including the OTEL_EXPORTER_OTLP_* env vars the SDK reads
@@ -145,14 +194,11 @@ function createExporters(options: LoggingOptions) {
         recordEffectiveState({
           logsEndpoint: resolveOtlpExporterUrl({
             endpoint: options.endpoint,
-            protocol: 'http/protobuf',
             signalEndpointKey: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT',
             resourcePath: '/v1/logs',
           }),
         });
-        return new OTLPLogExporter({
-          url,
-        });
+        return new Exporter({ url });
       }
       case 'console':
         return new ConsoleLogRecordExporter();
@@ -162,45 +208,18 @@ function createExporters(options: LoggingOptions) {
   });
 }
 
-function nameStringValuePairsToRecord(
-  pairs: NameStringValuePair[] | undefined
-): Record<string, string> | undefined {
-  if (pairs === undefined) return undefined;
-
-  const record: Record<string, string> = {};
-
-  for (const pair of pairs) {
-    if (pair.value !== null) {
-      record[pair.name] = pair.value;
-    }
-  }
-
-  return record;
-}
-
 function toExporter(
   configExporter: ConfigLogRecordExporter
 ): SdkLogRecordExporter {
-  if (configExporter.console !== undefined) {
+  if (configExporter.console !== undefined)
     return new ConsoleLogRecordExporter();
-  }
-
   if (configExporter.otlp_http !== undefined) {
-    const cxp = configExporter.otlp_http;
-    const url = cxp.endpoint ?? undefined;
-    return new OTLPLogExporter({
-      url,
-      headers: nameStringValuePairsToRecord(cxp.headers),
-      compression:
-        cxp.compression === 'gzip'
-          ? CompressionAlgorithm.GZIP
-          : CompressionAlgorithm.NONE,
-      timeoutMillis: cxp.timeout ?? undefined,
-    });
+    return new OTLPExporterBase(
+      configuredHttpExportDelegate(configExporter.otlp_http, logTransport)
+    );
   }
-
   throw new Error(
-    `Unsupported log exporter requested: ${Object.keys(configExporter)[0]}`
+    `Unsupported configured log exporter: ${Object.keys(configExporter)[0]}. Use otlp_http or console.`
   );
 }
 
@@ -210,13 +229,11 @@ export function defaultLogRecordProcessorFactory(
   const loggerFromConfig = getConfigLogger();
 
   if (loggerFromConfig === undefined) {
-    let exporters = createExporters(options);
-
-    if (!Array.isArray(exporters)) {
-      exporters = [exporters];
-    }
+    if (hasDeclarativeConfig()) return [];
+    const exporters = createExporters(options);
+    const batchOptions = getBatchProcessorOptions('OTEL_BLRP');
     return exporters.map(
-      (exporter) => new BatchLogRecordProcessor({ exporter })
+      (exporter) => new BatchLogRecordProcessor({ exporter, ...batchOptions })
     );
   }
 
@@ -228,10 +245,7 @@ export function defaultLogRecordProcessorFactory(
       processors.push(
         new BatchLogRecordProcessor({
           exporter: toExporter(batch.exporter),
-          maxExportBatchSize: batch.max_export_batch_size ?? undefined,
-          scheduledDelayMillis: batch.schedule_delay ?? undefined,
-          exportTimeoutMillis: batch.export_timeout ?? undefined,
-          maxQueueSize: batch.max_queue_size ?? undefined,
+          ...getBatchProcessorOptions('OTEL_BLRP', batch),
         })
       );
     } else if (configProcessor.simple !== undefined) {
@@ -240,6 +254,10 @@ export function defaultLogRecordProcessorFactory(
         new SimpleLogRecordProcessor({
           exporter: toExporter(simple.exporter),
         })
+      );
+    } else {
+      throw new Error(
+        `Unsupported configured log processor: ${Object.keys(configProcessor)[0]}`
       );
     }
   }

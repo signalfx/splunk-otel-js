@@ -50,7 +50,7 @@ if (process.argv.includes('--expect-unsupported')) {
     (function allocatingWork() {
       const retained = [];
       let batch = 0;
-      runForCpuTime(200, () => {
+      runForCpuTime(process.platform === 'win32' ? 300 : 200, () => {
         for (let i = 0; i < 1000; i++) {
           retained[i] = { value: `${batch}-${i}`.repeat(100) };
         }

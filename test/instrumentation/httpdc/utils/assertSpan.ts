@@ -13,37 +13,25 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import {
-  isValidSpanId,
-  SpanKind,
-  SpanStatus,
-  Exception,
-} from '@opentelemetry/api';
+import { isValidSpanId, SpanKind, SpanStatus } from '@opentelemetry/api';
 import { hrTimeToNanoseconds } from '@opentelemetry/core';
 import { ReadableSpan } from '@opentelemetry/sdk-trace';
 import {
-  SEMATTRS_HTTP_METHOD,
-  SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH,
-  SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH_UNCOMPRESSED,
-  SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH,
-  SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH_UNCOMPRESSED,
-  SEMATTRS_HTTP_SCHEME,
-  SEMATTRS_HTTP_SERVER_NAME,
-  SEMATTRS_HTTP_STATUS_CODE,
-  SEMATTRS_HTTP_TARGET,
-  SEMATTRS_HTTP_URL,
-  SEMATTRS_HTTP_USER_AGENT,
-  SEMATTRS_NET_HOST_IP,
-  SEMATTRS_NET_HOST_PORT,
-  SEMATTRS_NET_PEER_IP,
-  SEMATTRS_NET_PEER_NAME,
-  SEMATTRS_NET_PEER_PORT,
+  ATTR_ERROR_TYPE,
+  ATTR_HTTP_REQUEST_METHOD,
+  ATTR_HTTP_RESPONSE_STATUS_CODE,
+  ATTR_NETWORK_PEER_ADDRESS,
+  ATTR_NETWORK_PEER_PORT,
+  ATTR_SERVER_ADDRESS,
+  ATTR_URL_FULL,
+  ATTR_URL_PATH,
+  ATTR_URL_SCHEME,
+  ATTR_USER_AGENT_ORIGINAL,
 } from '@opentelemetry/semantic-conventions';
 import * as assert from 'assert';
 import * as http from 'http';
 import * as utils from '../../../../src/instrumentations/httpdc/utils';
 import { DummyPropagation } from './DummyPropagation';
-import { HTTP_ERROR_MESSAGE } from '../../../../src/instrumentations/httpdc/semconv';
 
 export const assertSpan = (
   span: ReadableSpan,
@@ -51,34 +39,32 @@ export const assertSpan = (
   validations: {
     httpStatusCode?: number;
     httpMethod: string;
-    resHeaders: http.IncomingHttpHeaders;
     hostname: string;
     pathname: string;
     reqHeaders?: http.OutgoingHttpHeaders;
-    path?: string | null;
     forceStatus?: SpanStatus;
-    serverName?: string;
     component: string;
-    noNetPeer?: boolean; // we don't expect net peer info when request throw before being sent
-    error?: Exception;
+    error?: Error;
   }
 ) => {
   assert.strictEqual(span.spanContext().traceId.length, 32);
   assert.strictEqual(span.spanContext().spanId.length, 16);
   assert.strictEqual(span.kind, kind);
   assert.strictEqual(span.name, validations.httpMethod);
-  assert.strictEqual(span.attributes[HTTP_ERROR_MESSAGE], span.status.message);
   assert.strictEqual(
-    span.attributes[SEMATTRS_HTTP_METHOD],
+    span.attributes[ATTR_HTTP_REQUEST_METHOD],
     validations.httpMethod
   );
   assert.strictEqual(
-    span.attributes[SEMATTRS_HTTP_TARGET],
-    validations.path || validations.pathname
-  );
-  assert.strictEqual(
-    span.attributes[SEMATTRS_HTTP_STATUS_CODE],
+    span.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE],
     validations.httpStatusCode
+  );
+  const errorStatus =
+    validations.httpStatusCode !== undefined &&
+    validations.httpStatusCode >= (kind === SpanKind.CLIENT ? 400 : 500);
+  assert.strictEqual(
+    span.attributes[ATTR_ERROR_TYPE],
+    errorStatus ? String(validations.httpStatusCode) : validations.error?.name
   );
 
   assert.strictEqual(span.links.length, 0);
@@ -101,10 +87,7 @@ export const assertSpan = (
   assert.deepStrictEqual(
     span.status,
     validations.forceStatus || {
-      code: utils.parseResponseStatus(
-        span.kind === SpanKind.CLIENT ? 400 : 500,
-        validations.httpStatusCode
-      ),
+      code: utils.parseResponseStatus(span.kind, validations.httpStatusCode),
     }
   );
 
@@ -114,77 +97,23 @@ export const assertSpan = (
   if (validations.reqHeaders) {
     const userAgent = validations.reqHeaders['user-agent'];
     if (userAgent) {
-      assert.strictEqual(span.attributes[SEMATTRS_HTTP_USER_AGENT], userAgent);
+      assert.strictEqual(span.attributes[ATTR_USER_AGENT_ORIGINAL], userAgent);
     }
   }
   if (span.kind === SpanKind.CLIENT) {
-    if (validations.resHeaders['content-length']) {
-      const contentLength = Number(validations.resHeaders['content-length']);
-
-      if (
-        validations.resHeaders['content-encoding'] &&
-        validations.resHeaders['content-encoding'] !== 'identity'
-      ) {
-        assert.strictEqual(
-          span.attributes[SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH],
-          contentLength
-        );
-      } else {
-        assert.strictEqual(
-          span.attributes[SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH_UNCOMPRESSED],
-          contentLength
-        );
-      }
-    }
+    const url = new URL(String(span.attributes[ATTR_URL_FULL]));
+    assert.strictEqual(url.hostname, validations.hostname);
+    assert.strictEqual(url.pathname, validations.pathname);
     assert.strictEqual(
-      span.attributes[SEMATTRS_NET_PEER_NAME],
-      validations.hostname,
-      'must be consistent (PEER_NAME and hostname)'
+      span.attributes[ATTR_SERVER_ADDRESS],
+      validations.hostname
     );
-    if (!validations.noNetPeer) {
-      assert.ok(span.attributes[SEMATTRS_NET_PEER_IP], 'must have PEER_IP');
-      assert.ok(span.attributes[SEMATTRS_NET_PEER_PORT], 'must have PEER_PORT');
-    }
-    assert.ok(
-      (span.attributes[SEMATTRS_HTTP_URL] as string).indexOf(
-        span.attributes[SEMATTRS_NET_PEER_NAME] as string
-      ) > -1,
-      'must be consistent'
-    );
+    assert.ok(span.attributes[ATTR_NETWORK_PEER_ADDRESS]);
+    assert.ok(span.attributes[ATTR_NETWORK_PEER_PORT]);
   }
   if (span.kind === SpanKind.SERVER) {
-    if (validations.reqHeaders && validations.reqHeaders['content-length']) {
-      const contentLength = validations.reqHeaders['content-length'];
-
-      if (
-        validations.reqHeaders['content-encoding'] &&
-        validations.reqHeaders['content-encoding'] !== 'identity'
-      ) {
-        assert.strictEqual(
-          span.attributes[SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH],
-          contentLength
-        );
-      } else {
-        assert.strictEqual(
-          span.attributes[SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH_UNCOMPRESSED],
-          contentLength
-        );
-      }
-    }
-    if (validations.serverName) {
-      assert.strictEqual(
-        span.attributes[SEMATTRS_HTTP_SERVER_NAME],
-        validations.serverName,
-        ' must have serverName attribute'
-      );
-      assert.ok(span.attributes[SEMATTRS_NET_HOST_PORT], 'must have HOST_PORT');
-      assert.ok(span.attributes[SEMATTRS_NET_HOST_IP], 'must have HOST_IP');
-    }
-    assert.strictEqual(
-      span.attributes[SEMATTRS_HTTP_SCHEME],
-      validations.component,
-      ' must have http.scheme attribute'
-    );
+    assert.strictEqual(span.attributes[ATTR_URL_PATH], validations.pathname);
+    assert.strictEqual(span.attributes[ATTR_URL_SCHEME], validations.component);
     assert.ok(typeof span.parentSpanContext?.spanId === 'string');
     assert.ok(isValidSpanId(span.parentSpanContext.spanId));
   } else if (validations.reqHeaders) {

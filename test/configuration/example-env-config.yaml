@@ -1,4 +1,4 @@
-file_format: "1.0-rc.2"
+file_format: "1.2"
 disabled: false
 log_level: warn
 attribute_limits:
@@ -30,6 +30,7 @@ logger_provider:
 meter_provider:
   readers:
     - periodic:
+        max_export_batch_size/development: 100
         interval: 60000
         timeout: 30000
         exporter:
@@ -46,7 +47,7 @@ meter_provider:
             default_histogram_aggregation: base2_exponential_bucket_histogram
         cardinality_limits:
           default: 2000
-          counter: 2000
+          counter: 25
           gauge: 2000
           histogram: 2000
           observable_counter: 2000
@@ -55,8 +56,9 @@ meter_provider:
           up_down_counter: 2000
     - periodic:
         exporter:
-          otlp_grpc:
-            endpoint: http://localhost:4320
+          otlp_http:
+            encoding: json
+            endpoint: http://localhost:4320/v1/metrics
             headers:
               - name: api-token
                 value: "abc"
@@ -134,8 +136,9 @@ tracer_provider:
             encoding: protobuf
     - batch:
         exporter:
-          otlp_grpc:
-            endpoint: http://localhost:4317
+          otlp_http:
+            encoding: json
+            endpoint: http://localhost:4320/v1/traces
             headers:
               - name: api-key
                 value: "1234"
@@ -241,7 +244,7 @@ distribution:
     profiling:
       exporter:
         otlp_log_http:
-          endpoint: "collector:4318/v1/logs" # SPLUNK_PROFILER_LOGS_ENDPOINT
+          endpoint: "http://collector:4318/v1/logs" # SPLUNK_PROFILER_LOGS_ENDPOINT
       always_on:
         cpu_profiler:                        # SPLUNK_PROFILER_ENABLED
           sampling_interval: 5               # SPLUNK_PROFILER_CALL_STACK_INTERVAL

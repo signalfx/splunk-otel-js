@@ -16,6 +16,10 @@
 import { test } from 'node:test';
 import { detectResource } from '../utils';
 import { loadAndSetExampleConfig } from './utils';
+import {
+  resetConfiguration,
+  setGlobalConfiguration,
+} from '../../src/configuration';
 import { strict as assert } from 'assert';
 import {
   ATTR_HOST_NAME,
@@ -28,9 +32,9 @@ test('resource detection from file configuration', async () => {
   const resource = detectResource();
   await resource.waitForAsyncAttributes?.();
 
-  // service detector
-  const instanceId = resource.attributes[ATTR_SERVICE_INSTANCE_ID];
-  assert.strictEqual(typeof instanceId, 'string');
+  // The example includes process.* and excludes process.command_args.
+  assert.equal(resource.attributes[ATTR_SERVICE_INSTANCE_ID], undefined);
+  assert.equal(resource.attributes['process.command_args'], undefined);
 
   // process detector
   assert.deepStrictEqual(
@@ -39,6 +43,34 @@ test('resource detection from file configuration', async () => {
   );
 
   // host detector
-  const hostName = resource.attributes[ATTR_HOST_NAME];
-  assert.strictEqual(typeof hostName, 'string');
+  assert.equal(resource.attributes[ATTR_HOST_NAME], undefined);
+  assert.equal(resource.attributes['os.type'], undefined);
+});
+
+test('a configuration file selects which environment attributes are detected', (t) => {
+  t.after(resetConfiguration);
+  const originalEnv = process.env;
+  process.env = {
+    ...originalEnv,
+    OTEL_RESOURCE_ATTRIBUTES: 'from.env=yes,service.name=from-attributes',
+    OTEL_SERVICE_NAME: 'from-service-name',
+  };
+  t.after(() => {
+    process.env = originalEnv;
+  });
+
+  setGlobalConfiguration({ file_format: '1.2' });
+  let resource = detectResource();
+  assert.equal(resource.attributes['from.env'], undefined);
+  assert.equal(resource.attributes['service.name'], undefined);
+  assert.equal(resource.attributes[ATTR_SERVICE_INSTANCE_ID], undefined);
+
+  setGlobalConfiguration({
+    file_format: '1.2',
+    resource: { 'detection/development': { detectors: [{ service: {} }] } },
+  });
+  resource = detectResource();
+  assert.equal(resource.attributes['from.env'], undefined);
+  assert.equal(resource.attributes['service.name'], 'from-service-name');
+  assert.equal(typeof resource.attributes[ATTR_SERVICE_INSTANCE_ID], 'string');
 });

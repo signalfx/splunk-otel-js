@@ -14,6 +14,5 @@
  * limitations under the License.
  */
 
-const all = require('./lib/instrument');
-
-module.exports = all;
+if (!require('node:worker_threads').isInternalThread)
+  require('./lib/instrument');

@@ -29,18 +29,17 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace';
 import {
-  NETTRANSPORTVALUES_IP_TCP,
-  SEMATTRS_HTTP_CLIENT_IP,
-  SEMATTRS_HTTP_FLAVOR,
-  SEMATTRS_NET_HOST_PORT,
-  SEMATTRS_NET_PEER_PORT,
-  SEMATTRS_NET_TRANSPORT,
+  ATTR_CLIENT_ADDRESS,
+  ATTR_SERVER_PORT,
+  ATTR_NETWORK_PEER_PORT,
+  ATTR_NETWORK_PROTOCOL_VERSION,
 } from '@opentelemetry/semantic-conventions';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import { HttpDcInstrumentation } from '../../../src/instrumentations/httpdc/httpdc';
 import { assertSpan } from './utils/assertSpan';
+import { getRPCMetadata, RPCType } from '@opentelemetry/core';
 import { DummyPropagation } from './utils/DummyPropagation';
 
 const instrumentation = new HttpDcInstrumentation();
@@ -58,7 +57,6 @@ let server: https.Server;
 const serverPort = 32345;
 const protocol = 'https';
 const hostname = 'localhost';
-const serverName = 'my.server.name';
 const pathname = '/test';
 const memoryExporter = new InMemorySpanExporter();
 const provider = new TracerProvider({
@@ -143,7 +141,6 @@ describe('HttpsInstrumentation', { skip: !isSupported() }, () => {
           httpStatusCode: result.statusCode!,
           httpMethod: result.method!,
           pathname,
-          resHeaders: result.resHeaders,
           reqHeaders: result.reqHeaders,
           component: 'https',
         };
@@ -152,11 +149,11 @@ describe('HttpsInstrumentation', { skip: !isSupported() }, () => {
         assertSpan(incomingSpan, SpanKind.SERVER, validations);
         assertSpan(outgoingSpan, SpanKind.CLIENT, validations);
         assert.strictEqual(
-          incomingSpan.attributes[SEMATTRS_NET_HOST_PORT],
+          incomingSpan.attributes[ATTR_SERVER_PORT],
           serverPort
         );
         assert.strictEqual(
-          outgoingSpan.attributes[SEMATTRS_NET_PEER_PORT],
+          outgoingSpan.attributes[ATTR_NETWORK_PEER_PORT],
           serverPort
         );
       });
@@ -185,7 +182,6 @@ describe('HttpsInstrumentation', { skip: !isSupported() }, () => {
             return false;
           },
           applyCustomAttributesOnSpan: customAttributeFunction,
-          serverName,
         });
         instrumentation.enable();
         server = https.createServer(
@@ -194,6 +190,11 @@ describe('HttpsInstrumentation', { skip: !isSupported() }, () => {
             cert: fs.readFileSync(SERVER_CERT),
           },
           (request, response) => {
+            if (request.url === '/orders/17') {
+              const rpc = getRPCMetadata(context.active());
+              assert.ok(rpc?.type === RPCType.HTTP);
+              rpc.route = '/orders/:id';
+            }
             if (request.url?.includes('/ignored')) {
               tracer.startSpan('some-span').end();
             }
@@ -202,6 +203,18 @@ describe('HttpsInstrumentation', { skip: !isSupported() }, () => {
         );
 
         server.listen(serverPort, done);
+      });
+
+      it('records the matched HTTPS route in the server span name and attributes', async () => {
+        await httpsRequest.get(`https://${hostname}:${serverPort}/orders/17`, {
+          headers: { 'user-agent': 'chrome' },
+        });
+        const span = spanByKind(
+          SpanKind.SERVER,
+          memoryExporter.getFinishedSpans()
+        );
+        assert.strictEqual(span.name, 'GET /orders/:id');
+        assert.strictEqual(span.attributes['http.route'], '/orders/:id');
       });
 
       after((_ctx, done) => {
@@ -227,23 +240,21 @@ describe('HttpsInstrumentation', { skip: !isSupported() }, () => {
           httpStatusCode: result.statusCode!,
           httpMethod: result.method!,
           pathname,
-          resHeaders: result.resHeaders,
           reqHeaders: result.reqHeaders,
           component: 'https',
-          serverName,
         };
 
         assert.strictEqual(spans.length, 2);
         assert.strictEqual(
-          incomingSpan.attributes[SEMATTRS_HTTP_CLIENT_IP],
+          incomingSpan.attributes[ATTR_CLIENT_ADDRESS],
           '<client>'
         );
         assert.strictEqual(
-          incomingSpan.attributes[SEMATTRS_NET_HOST_PORT],
+          incomingSpan.attributes[ATTR_SERVER_PORT],
           serverPort
         );
         assert.strictEqual(
-          outgoingSpan.attributes[SEMATTRS_NET_PEER_PORT],
+          outgoingSpan.attributes[ATTR_NETWORK_PEER_PORT],
           serverPort
         );
 
@@ -251,10 +262,9 @@ describe('HttpsInstrumentation', { skip: !isSupported() }, () => {
           { span: incomingSpan, kind: SpanKind.SERVER },
           { span: outgoingSpan, kind: SpanKind.CLIENT },
         ].forEach(({ span, kind }) => {
-          assert.strictEqual(span.attributes[SEMATTRS_HTTP_FLAVOR], '1.1');
           assert.strictEqual(
-            span.attributes[SEMATTRS_NET_TRANSPORT],
-            NETTRANSPORTVALUES_IP_TCP
+            span.attributes[ATTR_NETWORK_PROTOCOL_VERSION],
+            '1.1'
           );
           assertSpan(span, kind, validations);
         });

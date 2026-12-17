@@ -13,19 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { isSpanContextValid, trace } from '@opentelemetry/api';
 import type { Context } from '@opentelemetry/api';
-import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { loadExtension } from '.';
+import { SamplingContextManager } from './SamplingContextManager';
 import { logProfilingError } from './diagnostics';
 import type { ContextSamplingExtension } from './types';
 
 /** Propagates a private sampling token alongside the OpenTelemetry context. */
-export class V8InterruptProfilingContextManager extends AsyncLocalStorageContextManager {
-  private readonly _contextStorage = new AsyncLocalStorage<
-    Buffer | undefined
-  >();
+export class V8InterruptProfilingContextManager extends SamplingContextManager<Buffer> {
   private readonly _tokens = new WeakMap<Context, Buffer | undefined>();
   private _tokenErrorLogged = false;
 
@@ -50,23 +46,7 @@ export class V8InterruptProfilingContextManager extends AsyncLocalStorageContext
     });
   }
 
-  with<A extends unknown[], F extends (...args: A) => ReturnType<F>>(
-    context: Context,
-    fn: F,
-    thisArg?: ThisParameterType<F>,
-    ...args: A
-  ): ReturnType<F> {
-    return this._contextStorage.run(this._token(context), () =>
-      super.with(context, fn, thisArg, ...args)
-    );
-  }
-
-  disable(): this {
-    this._contextStorage.disable();
-    return super.disable();
-  }
-
-  private _token(context: Context): Buffer | undefined {
+  protected override _token(context: Context): Buffer | undefined {
     if (this._tokens.has(context)) {
       return this._tokens.get(context);
     }

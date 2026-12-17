@@ -37,6 +37,7 @@ import type {
 import { VOLUME_BAGGAGE_KEY } from '../../src/tracing/snapshots/SnapshotPropagator';
 import { snapshotProfiler } from '../../src/tracing/snapshots/Snapshots';
 import { cleanEnvironment } from '../utils';
+import { sampleAsyncAttachment } from './async_attachment';
 import { spinForSampling } from './integer_workload';
 
 function snapshotParent(traceId: string, volume: 'highest' | 'off') {
@@ -69,15 +70,23 @@ function runInTimer(work: () => void) {
 function assertCorrelatedSamples(
   samples: ProfilingStacktrace[],
   functionName: string,
-  expected: SpanContext
+  expected?: SpanContext
 ) {
   const matching = samples.filter(({ stacktrace }) =>
     stacktrace.some((frame) => frame[1] === functionName)
   );
   assert.ok(matching.length > 0, `No exported samples in ${functionName}`);
   for (const sample of matching) {
-    assert.equal(sample.traceId?.toString('hex'), expected.traceId);
-    assert.equal(sample.spanId?.toString('hex'), expected.spanId);
+    assert.equal(
+      sample.traceId?.toString('hex'),
+      expected?.traceId,
+      functionName
+    );
+    assert.equal(
+      sample.spanId?.toString('hex'),
+      expected?.spanId,
+      functionName
+    );
   }
 }
 
@@ -216,6 +225,9 @@ it(
     // Ending the selected span removes its filter before collection. Samples
     // already captured for it must survive until the SDK flushes both profiles.
     assert.equal(snapshots.activeSnapshots, 0);
+    const attached = await sampleAsyncAttachment(() =>
+      spinUntilSampled(continuous)
+    );
     await stop();
 
     const continuousSamples = continuousProfiles.flatMap(
@@ -223,6 +235,18 @@ it(
     );
     const snapshotSamples = snapshotProfiles.flatMap(
       (profile) => profile.stacktraces
+    );
+    await t.test(
+      'keeps an asynchronously attached span out of exported caller samples',
+      () => {
+        assertCorrelatedSamples(
+          continuousSamples,
+          'attachedChildWork',
+          attached
+        );
+        assertCorrelatedSamples(continuousSamples, 'callerWhileChildPending');
+        assertCorrelatedSamples(continuousSamples, 'callerAfterChildDisposal');
+      }
     );
     for (const functionName of [
       'selectedAfterAwait',

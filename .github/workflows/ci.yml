@@ -283,6 +283,8 @@ jobs:
         os: ['ubuntu-24.04', 'macos-latest', 'windows-2022']
         nodejs: *test_node_versions
         include:
+          - os: 'ubuntu-24.04'
+            nodejs: '22.22.3'
           - os: 'macos-latest'
             python_version: '3.11'
     services:

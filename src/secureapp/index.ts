@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+import { logs } from '@opentelemetry/api';
 import {
   SecureAppInstrumentation,
   SecureAppInstrumentationConfig,
@@ -47,7 +48,8 @@ export function startSecureapp(
       getConfigBoolean('SPLUNK_SECUREAPP_NO_SELF_REPORT', false),
   };
 
-  // The instrumentation picks up the global LoggerProvider from logsAPI.logs automatically
   const instrumentation = new Instrumentation(config);
+  // SecureApp's instrumentation defaults to the legacy Logs API.
+  instrumentation.setLoggerProvider?.(logs.getLoggerProvider());
   return { stop: () => instrumentation.disable() };
 }

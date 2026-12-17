@@ -325,7 +325,7 @@ for (const [mode, Manager, supported] of [
             '})',
           ].join('\n'),
           { filename }
-        )(() => work(60));
+        )(() => work(process.platform === 'win32' ? 120 : 60));
         const expected: SpanContext = {
           traceId: 'abcdef0123456789'.repeat(2),
           spanId: '0123456789abcdef',

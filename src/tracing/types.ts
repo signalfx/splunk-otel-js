@@ -38,14 +38,6 @@ export type CaptureHttpUriParameters = (
   params: Record<string, string | string[] | undefined>
 ) => void;
 
-/** Keeps the existing tracerConfig option shape while using sdk-trace. */
-export interface NodeTracerConfig extends TracerProviderOptions {
-  generalLimits?: {
-    attributeValueLengthLimit?: number;
-    attributeCountLimit?: number;
-  };
-}
-
 export interface TracingOptions {
   accessToken: string;
   realm?: string;
@@ -58,7 +50,7 @@ export interface TracingOptions {
   serverTimingEnabled: boolean;
   spanExporterFactory: SpanExporterFactory;
   spanProcessorFactory: SpanProcessorFactory;
-  tracerConfig: NodeTracerConfig;
+  tracerConfig: TracerProviderOptions;
   databaseTraceContextPropagationEnabled: boolean;
 }
 

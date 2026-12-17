@@ -11,8 +11,7 @@ module.exports = [
     status: { code: undefined },
     attributes: {
       'otel.scope.name': '@opentelemetry/instrumentation-express',
-      'otel.scope.version': '0.47.1',
-      'http.route': '/',
+      'otel.scope.version': '0.54.3',
       'express.name': 'query',
       'express.type': 'middleware',
       'span.kind': 'internal',
@@ -30,8 +29,7 @@ module.exports = [
     status: { code: undefined },
     attributes: {
       'otel.scope.name': '@opentelemetry/instrumentation-express',
-      'otel.scope.version': '0.47.1',
-      'http.route': '/',
+      'otel.scope.version': '0.54.3',
       'express.name': 'expressInit',
       'express.type': 'middleware',
       'span.kind': 'internal',
@@ -49,7 +47,7 @@ module.exports = [
     status: { code: undefined },
     attributes: {
       'otel.scope.name': '@opentelemetry/instrumentation-express',
-      'otel.scope.version': '0.47.1',
+      'otel.scope.version': '0.54.3',
       'http.route': '/main',
       'express.name': '/main',
       'express.type': 'request_handler',
@@ -63,8 +61,8 @@ module.exports = [
     hrStartTime: 1761131063309000000n,
     name: 'main',
     kind: 'internal',
-    parentSpanId: '96vR6IwdTzQ=',
-    parent: { id: '96vR6IwdTzQ=', traceId: '53KrOcBQVVYj2VgJ26ACcA==' },
+    parentSpanId: 'tdag4T9pqyc=',
+    parent: { id: 'tdag4T9pqyc=', traceId: '53KrOcBQVVYj2VgJ26ACcA==' },
     status: { code: undefined },
     attributes: {
       'otel.scope.name': 'splunk-otel-example-esbuild-cjs',

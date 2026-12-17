@@ -16,25 +16,28 @@
 
 import {
   detectResources,
-  envDetector,
   hostDetector,
   osDetector,
   processDetector,
   Resource,
   ResourceDetector,
+  resourceAttributesEnvDetector,
   serviceInstanceIdDetector,
+  serviceNameEnvDetector,
 } from '@opentelemetry/resources';
+import { attributeFilter } from './configuration/convert';
 import { containerDetector } from '@opentelemetry/resource-detector-container';
 import { distroDetector } from './detectors/DistroDetector';
 import { telemetrySdkDetector } from './detectors/TelemetrySdkDetector';
-import { getConfigResourceDetectors } from './configuration';
-import type { ExperimentalResourceDetector } from './configuration/schema';
+import { getConfigResourceDetection } from './configuration';
+import type { ExperimentalResourceDetectorConfigModel as ExperimentalResourceDetector } from '@opentelemetry/sdk-config';
 
 const defaultDetectors = [
   distroDetector,
   containerDetector,
   serviceInstanceIdDetector,
-  envDetector,
+  resourceAttributesEnvDetector,
+  serviceNameEnvDetector,
   hostDetector,
   osDetector,
   processDetector,
@@ -43,15 +46,15 @@ const defaultDetectors = [
 
 let detectedResource: Resource | undefined;
 
-function toDetector(
-  rd: ExperimentalResourceDetector
-): ResourceDetector | undefined {
-  if (rd.container !== undefined) return containerDetector;
-  if (rd.host !== undefined) return hostDetector;
-  if (rd.process !== undefined) return processDetector;
-  if (rd.service !== undefined) return serviceInstanceIdDetector;
-
-  return undefined;
+function toDetectors(rd: ExperimentalResourceDetector): ResourceDetector[] {
+  if (rd.container !== undefined) return [containerDetector];
+  if (rd.host !== undefined) return [hostDetector, osDetector];
+  if (rd.process !== undefined) return [processDetector];
+  if (rd.service !== undefined)
+    return [serviceInstanceIdDetector, serviceNameEnvDetector];
+  throw new Error(
+    `Unsupported configured resource detector: ${Object.keys(rd)[0]}`
+  );
 }
 
 export function getDetectedResource() {
@@ -59,18 +62,30 @@ export function getDetectedResource() {
     return detectedResource;
   }
 
-  const configDetectors = getConfigResourceDetectors();
+  const detection = getConfigResourceDetection();
 
-  if (configDetectors === undefined) {
+  if (detection === undefined) {
     detectedResource = detectResources({
       detectors: defaultDetectors,
     });
   } else {
-    const detectors = configDetectors
-      .map(toDetector)
-      .filter((d) => d !== undefined);
+    const detectors = (detection.detectors ?? []).flatMap(toDetectors);
+    const include =
+      detection.attributes && attributeFilter(detection.attributes);
+    const selected = include
+      ? detectors.map((detector): ResourceDetector => ({
+          detect(config) {
+            const { attributes } = detector.detect(config);
+            return {
+              attributes: Object.fromEntries(
+                Object.entries(attributes ?? {}).filter(([key]) => include(key))
+              ),
+            };
+          },
+        }))
+      : detectors;
     detectedResource = detectResources({
-      detectors: [distroDetector, telemetrySdkDetector, ...detectors],
+      detectors: [distroDetector, telemetrySdkDetector, ...selected],
     });
   }
 

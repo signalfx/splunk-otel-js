@@ -13,13 +13,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { describe, before, beforeEach, after, it } from 'node:test';
+import { describe, before, beforeEach, afterEach, after, it } from 'node:test';
+import { once } from 'node:events';
 import {
   AggregationTemporality,
   DataPointType,
   MeterProvider,
 } from '@opentelemetry/sdk-metrics';
-import { TracerProvider } from '@opentelemetry/sdk-trace';
+import {
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+  TracerProvider,
+} from '@opentelemetry/sdk-trace';
 import {
   ATTR_ERROR_TYPE,
   ATTR_HTTP_REQUEST_METHOD,
@@ -29,21 +34,12 @@ import {
   ATTR_SERVER_ADDRESS,
   ATTR_SERVER_PORT,
   ATTR_URL_SCHEME,
-  SEMATTRS_HTTP_FLAVOR,
-  SEMATTRS_HTTP_METHOD,
-  SEMATTRS_HTTP_SCHEME,
-  SEMATTRS_HTTP_STATUS_CODE,
-  SEMATTRS_NET_HOST_NAME,
-  SEMATTRS_NET_HOST_PORT,
-  SEMATTRS_NET_PEER_NAME,
-  SEMATTRS_NET_PEER_PORT,
 } from '@opentelemetry/semantic-conventions';
 import * as assert from 'assert';
 import { HttpDcInstrumentation } from '../../../src/instrumentations/httpdc/httpdc';
 import { httpRequest, isSupported } from './utils/utils';
 import { TestMetricReader } from '../../utils';
-import { context, ContextManager } from '@opentelemetry/api';
-import { SemconvStability } from '@opentelemetry/instrumentation';
+import { context, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 const instrumentation = new HttpDcInstrumentation();
 instrumentation.enable();
 instrumentation.disable();
@@ -57,7 +53,10 @@ const serverPort = 22446;
 const protocol = 'http';
 const hostname = 'localhost';
 const pathname = '/test';
-const tracerProvider = new TracerProvider();
+const exporter = new InMemorySpanExporter();
+const tracerProvider = new TracerProvider({
+  spanProcessors: [new SimpleSpanProcessor({ exporter })],
+});
 
 const metricReader = new TestMetricReader(AggregationTemporality.DELTA);
 const meterProvider = new MeterProvider({ readers: [metricReader] });
@@ -66,12 +65,18 @@ instrumentation.setTracerProvider(tracerProvider);
 instrumentation.setMeterProvider(meterProvider);
 
 describe('metrics', { skip: !isSupported() }, () => {
-  let contextManager: ContextManager;
+  let streamingResponse: http.ServerResponse;
 
-  beforeEach(async () => {
-    contextManager = new AsyncLocalStorageContextManager().enable();
-    context.setGlobalContextManager(contextManager);
+  beforeEach(() => {
+    exporter.reset();
+    context.setGlobalContextManager(
+      new AsyncLocalStorageContextManager().enable()
+    );
     instrumentation['_updateMetricInstruments']();
+  });
+
+  afterEach(() => {
+    context.disable();
   });
 
   before(() => {
@@ -82,6 +87,13 @@ describe('metrics', { skip: !isSupported() }, () => {
       assert.strictEqual(rpcData.type, RPCType.HTTP);
       assert.strictEqual(rpcData.route, undefined);
       rpcData.route = 'TheRoute';
+      if (request.url === '/stream') {
+        streamingResponse = response;
+        response.write('first chunk');
+        return;
+      }
+      if (request.url === '/missing') response.statusCode = 404;
+      if (request.url === '/unavailable') response.statusCode = 503;
       response.end('Test Server Response');
     });
     server.listen(serverPort);
@@ -91,385 +103,182 @@ describe('metrics', { skip: !isSupported() }, () => {
     server.close();
     instrumentation.disable();
   });
-  describe('with no stability set', () => {
-    it('should add server/client duration metrics', async () => {
-      const requestCount = 3;
-      for (let i = 0; i < requestCount; i++) {
-        await httpRequest.get(
-          `${protocol}://${hostname}:${serverPort}${pathname}`
-        );
-      }
+  it('should add server/client duration metrics', async () => {
+    const requestCount = 3;
+    for (let i = 0; i < requestCount; i++) {
+      await httpRequest.get(
+        `${protocol}://${hostname}:${serverPort}${pathname}`
+      );
+    }
 
+    let { resourceMetrics } = await metricReader.collect();
+    let scopeMetrics = resourceMetrics.scopeMetrics;
+    assert.strictEqual(scopeMetrics.length, 1, 'scopeMetrics count');
+    let metrics = scopeMetrics[0].metrics;
+    assert.strictEqual(metrics.length, 2, 'metrics count');
+    assert.strictEqual(metrics[0].dataPointType, DataPointType.HISTOGRAM);
+    assert.strictEqual(
+      metrics[0].descriptor.description,
+      'Duration of HTTP server requests.'
+    );
+    assert.strictEqual(
+      metrics[0].descriptor.name,
+      'http.server.request.duration'
+    );
+    assert.strictEqual(metrics[0].descriptor.unit, 's');
+    assert.strictEqual(metrics[0].dataPoints.length, 1);
+    assert.strictEqual(
+      (metrics[0].dataPoints[0].value as any).count,
+      requestCount
+    );
+    assert.deepStrictEqual(metrics[0].dataPoints[0].attributes, {
+      [ATTR_HTTP_REQUEST_METHOD]: 'GET',
+      [ATTR_URL_SCHEME]: 'http',
+      [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
+      [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
+      [ATTR_HTTP_ROUTE]: 'TheRoute',
+    });
+
+    assert.strictEqual(metrics[1].dataPointType, DataPointType.HISTOGRAM);
+    assert.strictEqual(
+      metrics[1].descriptor.description,
+      'Duration of HTTP client requests.'
+    );
+    assert.strictEqual(
+      metrics[1].descriptor.name,
+      'http.client.request.duration'
+    );
+    assert.strictEqual(metrics[1].descriptor.unit, 's');
+    assert.strictEqual(metrics[1].dataPoints.length, 1);
+    assert.strictEqual(
+      (metrics[1].dataPoints[0].value as any).count,
+      requestCount
+    );
+
+    assert.deepStrictEqual(metrics[1].dataPoints[0].attributes, {
+      [ATTR_HTTP_REQUEST_METHOD]: 'GET',
+      [ATTR_SERVER_ADDRESS]: 'localhost',
+      [ATTR_SERVER_PORT]: serverPort,
+      [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
+      [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
+    });
+
+    assert.throws(() =>
+      http.request({
+        hostname,
+        port: serverPort,
+        pathname,
+        headers: { cookie: undefined },
+      })
+    );
+
+    ({ resourceMetrics } = await metricReader.collect());
+    scopeMetrics = resourceMetrics.scopeMetrics;
+    assert.strictEqual(scopeMetrics.length, 1, 'scopeMetrics count');
+    metrics = scopeMetrics[0].metrics;
+    assert.strictEqual(metrics.length, 1, 'metrics count');
+    assert.strictEqual(metrics[0].dataPointType, DataPointType.HISTOGRAM);
+    assert.strictEqual(
+      metrics[0].descriptor.description,
+      'Duration of HTTP client requests.'
+    );
+    assert.strictEqual(
+      metrics[0].descriptor.name,
+      'http.client.request.duration'
+    );
+    assert.strictEqual(metrics[0].descriptor.unit, 's');
+    assert.strictEqual(metrics[0].dataPoints.length, 1);
+    assert.strictEqual((metrics[0].dataPoints[0].value as any).count, 1);
+
+    assert.deepStrictEqual(metrics[0].dataPoints[0].attributes, {
+      [ATTR_HTTP_REQUEST_METHOD]: 'GET',
+      [ATTR_SERVER_ADDRESS]: 'localhost',
+      [ATTR_SERVER_PORT]: serverPort,
+      [ATTR_ERROR_TYPE]: 'TypeError',
+    });
+  });
+
+  it('records HTTP errors by status code and span kind', async () => {
+    for (const [path, status] of [
+      ['/missing', 404],
+      ['/unavailable', 503],
+    ] as const) {
+      await httpRequest.get(`${protocol}://${hostname}:${serverPort}${path}`);
       const { resourceMetrics } = await metricReader.collect();
-      const scopeMetrics = resourceMetrics.scopeMetrics;
-      assert.strictEqual(scopeMetrics.length, 1, 'scopeMetrics count');
-      const metrics = scopeMetrics[0].metrics;
-      assert.strictEqual(metrics.length, 2, 'metrics count');
-      assert.strictEqual(metrics[0].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[0].descriptor.description,
-        'Measures the duration of inbound HTTP requests.'
-      );
-      assert.strictEqual(metrics[0].descriptor.name, 'http.server.duration');
-      assert.strictEqual(metrics[0].descriptor.unit, 'ms');
-      assert.strictEqual(metrics[0].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[0].dataPoints[0].value as any).count,
-        requestCount
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_SCHEME],
-        'http'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_METHOD],
-        'GET'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_FLAVOR],
-        '1.1'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_NET_HOST_NAME],
-        'localhost'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_STATUS_CODE],
-        200
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_NET_HOST_PORT],
-        serverPort
-      );
-
-      assert.strictEqual(metrics[1].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[1].descriptor.description,
-        'Measures the duration of outbound HTTP requests.'
-      );
-      assert.strictEqual(metrics[1].descriptor.name, 'http.client.duration');
-      assert.strictEqual(metrics[1].descriptor.unit, 'ms');
-      assert.strictEqual(metrics[1].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[1].dataPoints[0].value as any).count,
-        requestCount
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_HTTP_METHOD],
-        'GET'
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_NET_PEER_NAME],
-        'localhost'
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_NET_PEER_PORT],
-        serverPort
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_HTTP_STATUS_CODE],
-        200
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_HTTP_FLAVOR],
-        '1.1'
-      );
-    });
-  });
-
-  describe('with semconv stability set to stable', () => {
-    before(() => {
-      instrumentation.setConfig({ semconvStability: SemconvStability.STABLE });
-    });
-
-    it('should add server/client duration metrics', async () => {
-      const requestCount = 3;
-      for (let i = 0; i < requestCount; i++) {
-        await httpRequest.get(
-          `${protocol}://${hostname}:${serverPort}${pathname}`
+      const metrics = resourceMetrics.scopeMetrics[0].metrics;
+      assert.strictEqual(metrics.length, 2);
+      for (const metric of metrics) {
+        const { attributes } = metric.dataPoints[0];
+        assert.strictEqual(attributes[ATTR_HTTP_RESPONSE_STATUS_CODE], status);
+        const isError =
+          metric.descriptor.name === 'http.client.request.duration' ||
+          status >= 500;
+        assert.strictEqual(
+          attributes[ATTR_ERROR_TYPE],
+          isError ? String(status) : undefined
         );
       }
-
-      let { resourceMetrics } = await metricReader.collect();
-      let scopeMetrics = resourceMetrics.scopeMetrics;
-      assert.strictEqual(scopeMetrics.length, 1, 'scopeMetrics count');
-      let metrics = scopeMetrics[0].metrics;
-      assert.strictEqual(metrics.length, 2, 'metrics count');
-      assert.strictEqual(metrics[0].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[0].descriptor.description,
-        'Duration of HTTP server requests.'
-      );
-      assert.strictEqual(
-        metrics[0].descriptor.name,
-        'http.server.request.duration'
-      );
-      assert.strictEqual(metrics[0].descriptor.unit, 's');
-      assert.strictEqual(metrics[0].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[0].dataPoints[0].value as any).count,
-        requestCount
-      );
-      assert.deepStrictEqual(metrics[0].dataPoints[0].attributes, {
-        [ATTR_HTTP_REQUEST_METHOD]: 'GET',
-        [ATTR_URL_SCHEME]: 'http',
-        [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
-        [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
-        [ATTR_HTTP_ROUTE]: 'TheRoute',
-      });
-
-      assert.strictEqual(metrics[1].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[1].descriptor.description,
-        'Duration of HTTP client requests.'
-      );
-      assert.strictEqual(
-        metrics[1].descriptor.name,
-        'http.client.request.duration'
-      );
-      assert.strictEqual(metrics[1].descriptor.unit, 's');
-      assert.strictEqual(metrics[1].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[1].dataPoints[0].value as any).count,
-        requestCount
-      );
-
-      assert.deepStrictEqual(metrics[1].dataPoints[0].attributes, {
-        [ATTR_HTTP_REQUEST_METHOD]: 'GET',
-        [ATTR_SERVER_ADDRESS]: 'localhost',
-        [ATTR_SERVER_PORT]: serverPort,
-        [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
-        [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
-      });
-
-      assert.throws(() =>
-        http.request({
-          hostname,
-          port: serverPort,
-          pathname,
-          headers: { cookie: undefined },
-        })
-      );
-
-      ({ resourceMetrics } = await metricReader.collect());
-      scopeMetrics = resourceMetrics.scopeMetrics;
-      assert.strictEqual(scopeMetrics.length, 1, 'scopeMetrics count');
-      metrics = scopeMetrics[0].metrics;
-      assert.strictEqual(metrics.length, 1, 'metrics count');
-      assert.strictEqual(metrics[0].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[0].descriptor.description,
-        'Duration of HTTP client requests.'
-      );
-      assert.strictEqual(
-        metrics[0].descriptor.name,
-        'http.client.request.duration'
-      );
-      assert.strictEqual(metrics[0].descriptor.unit, 's');
-      assert.strictEqual(metrics[0].dataPoints.length, 1);
-      assert.strictEqual((metrics[0].dataPoints[0].value as any).count, 1);
-
-      assert.deepStrictEqual(metrics[0].dataPoints[0].attributes, {
-        [ATTR_HTTP_REQUEST_METHOD]: 'GET',
-        [ATTR_SERVER_ADDRESS]: 'localhost',
-        [ATTR_SERVER_PORT]: serverPort,
-        [ATTR_ERROR_TYPE]: 'TypeError',
-      });
-    });
+    }
   });
 
-  describe('with semconv stability set to duplicate', () => {
-    before(() => {
-      instrumentation['_semconvStability'] = SemconvStability.DUPLICATE;
-    });
-
-    it('should add server/client duration metrics', async () => {
-      const requestCount = 3;
-      for (let i = 0; i < requestCount; i++) {
-        await httpRequest.get(
-          `${protocol}://${hostname}:${serverPort}${pathname}`
+  for (const interrupted of [false, true]) {
+    it(`measures a streamed response through ${interrupted ? 'a connection error' : 'the final chunk'}`, async () => {
+      const response = await new Promise<http.IncomingMessage>(
+        (resolve, reject) => {
+          http
+            .get(`http://${hostname}:${serverPort}/stream`, resolve)
+            .on('error', reject);
+        }
+      );
+      await once(response, 'data');
+      try {
+        assert.strictEqual(exporter.getFinishedSpans().length, 0);
+        const beforeEnd = await metricReader.collect();
+        assert.strictEqual(beforeEnd.resourceMetrics.scopeMetrics.length, 0);
+      } finally {
+        if (interrupted) {
+          const completed = Promise.all([
+            once(response, 'error'),
+            once(streamingResponse, 'close'),
+          ]);
+          streamingResponse.destroy();
+          await completed;
+        } else {
+          const completed = once(response, 'end');
+          streamingResponse.end('final chunk');
+          await completed;
+        }
+      }
+      const spans = exporter.getFinishedSpans();
+      assert.strictEqual(spans.length, 2);
+      const { resourceMetrics } = await metricReader.collect();
+      const metrics = resourceMetrics.scopeMetrics[0].metrics;
+      assert.strictEqual(metrics.length, 2);
+      for (const span of spans) {
+        const kind = span.kind === SpanKind.SERVER ? 'server' : 'client';
+        const metric = metrics.find(
+          (m) => m.descriptor.name === `http.${kind}.request.duration`
+        );
+        assert.ok(metric && metric.dataPointType === DataPointType.HISTOGRAM);
+        assert.strictEqual(metric.dataPoints.length, 1);
+        const point = metric.dataPoints[0];
+        assert.strictEqual(point.value.count, 1);
+        assert.strictEqual(
+          point.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE],
+          200
+        );
+        const expected = interrupted
+          ? span.kind === SpanKind.SERVER
+            ? 'ERR_STREAM_PREMATURE_CLOSE'
+            : 'Error'
+          : undefined;
+        assert.strictEqual(point.attributes[ATTR_ERROR_TYPE], expected);
+        assert.strictEqual(span.attributes[ATTR_ERROR_TYPE], expected);
+        assert.strictEqual(
+          span.status.code,
+          interrupted ? SpanStatusCode.ERROR : SpanStatusCode.UNSET
         );
       }
-
-      let { resourceMetrics } = await metricReader.collect();
-      let scopeMetrics = resourceMetrics.scopeMetrics;
-      assert.strictEqual(scopeMetrics.length, 1, 'scopeMetrics count');
-      let metrics = scopeMetrics[0].metrics;
-      assert.strictEqual(metrics.length, 4, 'metrics count');
-
-      // old metrics
-      assert.strictEqual(metrics[0].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[0].descriptor.description,
-        'Measures the duration of inbound HTTP requests.'
-      );
-      assert.strictEqual(metrics[0].descriptor.name, 'http.server.duration');
-      assert.strictEqual(metrics[0].descriptor.unit, 'ms');
-      assert.strictEqual(metrics[0].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[0].dataPoints[0].value as any).count,
-        requestCount
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_SCHEME],
-        'http'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_METHOD],
-        'GET'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_FLAVOR],
-        '1.1'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_NET_HOST_NAME],
-        'localhost'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_STATUS_CODE],
-        200
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_NET_HOST_PORT],
-        serverPort
-      );
-
-      assert.strictEqual(metrics[1].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[1].descriptor.description,
-        'Measures the duration of outbound HTTP requests.'
-      );
-      assert.strictEqual(metrics[1].descriptor.name, 'http.client.duration');
-      assert.strictEqual(metrics[1].descriptor.unit, 'ms');
-      assert.strictEqual(metrics[1].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[1].dataPoints[0].value as any).count,
-        requestCount
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_HTTP_METHOD],
-        'GET'
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_NET_PEER_NAME],
-        'localhost'
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_NET_PEER_PORT],
-        serverPort
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_HTTP_STATUS_CODE],
-        200
-      );
-      assert.strictEqual(
-        metrics[1].dataPoints[0].attributes[SEMATTRS_HTTP_FLAVOR],
-        '1.1'
-      );
-
-      // Stable metrics
-      assert.strictEqual(metrics[2].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[2].descriptor.description,
-        'Duration of HTTP server requests.'
-      );
-      assert.strictEqual(
-        metrics[2].descriptor.name,
-        'http.server.request.duration'
-      );
-      assert.strictEqual(metrics[2].descriptor.unit, 's');
-      assert.strictEqual(metrics[2].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[2].dataPoints[0].value as any).count,
-        requestCount
-      );
-      assert.deepStrictEqual(metrics[2].dataPoints[0].attributes, {
-        [ATTR_HTTP_REQUEST_METHOD]: 'GET',
-        [ATTR_URL_SCHEME]: 'http',
-        [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
-        [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
-        [ATTR_HTTP_ROUTE]: 'TheRoute',
-      });
-
-      assert.strictEqual(metrics[3].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[3].descriptor.description,
-        'Duration of HTTP client requests.'
-      );
-      assert.strictEqual(
-        metrics[3].descriptor.name,
-        'http.client.request.duration'
-      );
-      assert.strictEqual(metrics[3].descriptor.unit, 's');
-      assert.strictEqual(metrics[3].dataPoints.length, 1);
-      assert.strictEqual(
-        (metrics[3].dataPoints[0].value as any).count,
-        requestCount
-      );
-
-      assert.deepStrictEqual(metrics[3].dataPoints[0].attributes, {
-        [ATTR_HTTP_REQUEST_METHOD]: 'GET',
-        [ATTR_SERVER_ADDRESS]: 'localhost',
-        [ATTR_SERVER_PORT]: serverPort,
-        [ATTR_NETWORK_PROTOCOL_VERSION]: '1.1',
-        [ATTR_HTTP_RESPONSE_STATUS_CODE]: 200,
-      });
-
-      assert.throws(() =>
-        http.request({
-          hostname,
-          port: serverPort,
-          pathname,
-          headers: { cookie: undefined },
-        })
-      );
-
-      ({ resourceMetrics } = await metricReader.collect());
-      scopeMetrics = resourceMetrics.scopeMetrics;
-      assert.strictEqual(scopeMetrics.length, 1, 'scopeMetrics count');
-      metrics = scopeMetrics[0].metrics;
-      assert.strictEqual(metrics.length, 2, 'metrics count');
-
-      // Old metrics
-      assert.strictEqual(metrics[0].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[0].descriptor.description,
-        'Measures the duration of outbound HTTP requests.'
-      );
-      assert.strictEqual(metrics[0].descriptor.name, 'http.client.duration');
-      assert.strictEqual(metrics[0].descriptor.unit, 'ms');
-      assert.strictEqual(metrics[0].dataPoints.length, 1);
-      assert.strictEqual((metrics[0].dataPoints[0].value as any).count, 1);
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_HTTP_METHOD],
-        'GET'
-      );
-      assert.strictEqual(
-        metrics[0].dataPoints[0].attributes[SEMATTRS_NET_PEER_NAME],
-        'localhost'
-      );
-
-      // Stable metrics
-      assert.strictEqual(metrics[1].dataPointType, DataPointType.HISTOGRAM);
-      assert.strictEqual(
-        metrics[1].descriptor.description,
-        'Duration of HTTP client requests.'
-      );
-      assert.strictEqual(
-        metrics[1].descriptor.name,
-        'http.client.request.duration'
-      );
-      assert.strictEqual(metrics[1].descriptor.unit, 's');
-      assert.strictEqual(metrics[1].dataPoints.length, 1);
-      assert.strictEqual((metrics[1].dataPoints[0].value as any).count, 1);
-
-      assert.deepStrictEqual(metrics[1].dataPoints[0].attributes, {
-        [ATTR_HTTP_REQUEST_METHOD]: 'GET',
-        [ATTR_SERVER_ADDRESS]: 'localhost',
-        [ATTR_SERVER_PORT]: serverPort,
-        [ATTR_ERROR_TYPE]: 'TypeError',
-      });
     });
-  });
+  }
 });

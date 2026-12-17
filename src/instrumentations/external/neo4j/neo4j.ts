@@ -14,18 +14,20 @@
  * limitations under the License.
  */
 import {
-  SpanStatusCode,
+  Histogram,
+  Attributes,
   diag,
   trace,
   context,
-  SpanKind,
 } from '@opentelemetry/api';
 import {
-  ATTR_DB_NAME,
-  ATTR_DB_OPERATION,
-  ATTR_DB_STATEMENT,
-  ATTR_DB_SYSTEM,
-} from './semconv';
+  ATTR_DB_SYSTEM_NAME,
+  ATTR_DB_QUERY_TEXT,
+} from '@opentelemetry/semantic-conventions';
+import {
+  createDbDurationHistogram,
+  DatabaseOperation,
+} from '../database-operation';
 import { VERSION } from '../../../version';
 import type * as neo4j from 'neo4j-driver';
 import {
@@ -37,13 +39,25 @@ import {
   safeExecuteInTheMiddle,
 } from '@opentelemetry/instrumentation';
 import { Neo4jInstrumentationConfig } from './types';
-import { getAttributesFromNeo4jSession } from './utils';
+import {
+  getErrorAttributes,
+  getQueryText,
+  getSessionAttributes,
+  getSummaryAttributes,
+  RunTarget,
+} from './utils';
 
 type RunArgs =
   | Parameters<neo4j.Session['run']>
   | Parameters<neo4j.Transaction['run']>;
 
 export class Neo4jInstrumentation extends InstrumentationBase<Neo4jInstrumentationConfig> {
+  declare private duration: Histogram;
+
+  protected override _updateMetricInstruments() {
+    this.duration = createDbDurationHistogram(this.meter);
+  }
+
   constructor(config: Neo4jInstrumentationConfig = {}) {
     super('splunk-opentelemetry-instrumentation-neo4j', VERSION, config);
   }
@@ -100,35 +114,35 @@ export class Neo4jInstrumentation extends InstrumentationBase<Neo4jInstrumentati
       fileExport.default.prototype,
       'run',
       (originalRun: neo4j.Session['run']) => {
-        return function (this: unknown, ...args: RunArgs) {
+        return function (this: RunTarget, ...args: RunArgs) {
           if (self.getConfig().ignoreOrphanedSpans) {
             if (!trace.getSpan(context.active())) {
               return originalRun.apply(this, args);
             }
           }
 
-          const connectionAttributes = getAttributesFromNeo4jSession(this);
-          const query = args[0] as string;
-          const operation = query.trim().split(/\s+/)[0];
-          const span = self.tracer.startSpan(
-            `${operation} ${connectionAttributes[ATTR_DB_NAME]}`,
-            {
-              attributes: {
-                ...connectionAttributes,
-                [ATTR_DB_SYSTEM]: 'neo4j',
-                [ATTR_DB_OPERATION]: operation,
-                [ATTR_DB_STATEMENT]: query,
-              },
-              kind: SpanKind.CLIENT,
-            }
-          );
-          let spanEnded = false;
-          const endSpan = () => {
-            if (spanEnded) return;
-
-            span.end();
-            spanEnded = true;
+          const attributes: Attributes = {
+            [ATTR_DB_SYSTEM_NAME]: 'neo4j',
+            ...getSessionAttributes(this),
           };
+          const query = getQueryText(
+            args[0],
+            args[1],
+            self.getConfig().captureQueryText
+          );
+          if (query !== undefined) attributes[ATTR_DB_QUERY_TEXT] = query;
+          const operation = new DatabaseOperation(
+            self.tracer,
+            self.duration,
+            attributes
+          );
+          let response: neo4j.Result;
+          try {
+            response = originalRun.apply(this, args);
+          } catch (error) {
+            operation.end(getErrorAttributes(error), error);
+            throw error;
+          }
 
           const patchObserver = (observer: neo4j.ResultObserver) => {
             const records: neo4j.Record[] = [];
@@ -139,8 +153,8 @@ export class Neo4jInstrumentation extends InstrumentationBase<Neo4jInstrumentati
                 ...args: Parameters<NonNullable<neo4j.ResultObserver['onKeys']>>
               ) {
                 if (!observer.onKeys) return;
-                if (!observer.onCompleted) {
-                  endSpan();
+                if (!observer.onCompleted && !observer.onNext) {
+                  operation.end();
                 }
                 return observer.onKeys.apply(this, args);
               },
@@ -160,22 +174,24 @@ export class Neo4jInstrumentation extends InstrumentationBase<Neo4jInstrumentati
                 >
               ) {
                 const responseHook = self.getConfig().responseHook;
-                if (responseHook) {
-                  safeExecuteInTheMiddle(
-                    () =>
-                      responseHook(span, {
-                        records: records,
-                        summary: args[0],
-                      }),
-                    (e) => {
-                      if (e) {
-                        diag.error('responseHook error', e);
-                      }
-                    },
-                    true
-                  );
-                }
-                endSpan();
+                operation.end(
+                  getSummaryAttributes(args[0]),
+                  undefined,
+                  responseHook
+                    ? () =>
+                        safeExecuteInTheMiddle(
+                          () =>
+                            responseHook(operation.span, {
+                              records,
+                              summary: args[0],
+                            }),
+                          (e) => {
+                            if (e) diag.error('responseHook error', e);
+                          },
+                          true
+                        )
+                    : undefined
+                );
                 if (observer.onCompleted)
                   return observer.onCompleted.apply(this, args);
               },
@@ -186,39 +202,25 @@ export class Neo4jInstrumentation extends InstrumentationBase<Neo4jInstrumentati
                 >
               ) {
                 const err = args[0];
-                span.recordException(err);
-                span.setStatus({
-                  code: SpanStatusCode.ERROR,
-                  message: err.message,
-                });
-                endSpan();
+                operation.end(getErrorAttributes(err), err);
                 if (observer.onError) return observer.onError.apply(this, args);
               },
             };
           };
 
-          const response: neo4j.Result = originalRun.apply(this, args);
-
-          // Necessary for neo4j 5.x
+          // Decorate the application observer once, after the driver has converted
+          // Bolt metadata into a ResultSummary. Older drivers only expose subscribe.
           if (typeof response._decorateObserver === 'function') {
-            const originalDecorate = response._decorateObserver;
-
-            response._decorateObserver = function patchedDecorate(
-              originalObserver
-            ) {
-              const observer = originalDecorate.call(
-                response,
-                originalObserver
-              );
-              return patchObserver(observer);
+            const original = response._decorateObserver;
+            response._decorateObserver = function (observer) {
+              return original.call(this, patchObserver(observer));
+            };
+          } else {
+            const original = response.subscribe;
+            response.subscribe = function (observer) {
+              return original.call(this, patchObserver(observer));
             };
           }
-
-          const originalSubscribe = response.subscribe;
-          response.subscribe = function (observer) {
-            return originalSubscribe.call(this, patchObserver(observer));
-          };
-
           return response;
         };
       }

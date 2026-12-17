@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
+import { getInstrumentations } from '../src';
 import {
   bundledInstrumentations,
-  getInstrumentations,
   configureInstrumentations,
 } from '../src/instrumentations';
 import { cleanEnvironment } from './utils';

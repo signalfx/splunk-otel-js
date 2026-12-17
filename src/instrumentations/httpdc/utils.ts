@@ -14,13 +14,14 @@
  * limitations under the License.
  */
 import {
-  Attributes,
-  SpanStatusCode,
-  Span,
   context,
+  Attributes,
   DiagLogger,
-  AttributeValue,
+  Span,
+  SpanKind,
+  SpanStatusCode,
 } from '@opentelemetry/api';
+import { getRPCMetadata, RPCType } from '@opentelemetry/core';
 import {
   ATTR_CLIENT_ADDRESS,
   ATTR_ERROR_TYPE,
@@ -35,370 +36,221 @@ import {
   ATTR_SERVER_PORT,
   ATTR_URL_FULL,
   ATTR_URL_PATH,
+  ATTR_URL_QUERY,
   ATTR_URL_SCHEME,
   ATTR_USER_AGENT_ORIGINAL,
-  NETTRANSPORTVALUES_IP_TCP,
-  NETTRANSPORTVALUES_IP_UDP,
-  SEMATTRS_HTTP_CLIENT_IP,
-  SEMATTRS_HTTP_FLAVOR,
-  SEMATTRS_HTTP_HOST,
-  SEMATTRS_HTTP_METHOD,
-  SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH,
-  SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH_UNCOMPRESSED,
-  SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH,
-  SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH_UNCOMPRESSED,
-  SEMATTRS_HTTP_ROUTE,
-  SEMATTRS_HTTP_SCHEME,
-  SEMATTRS_HTTP_SERVER_NAME,
-  SEMATTRS_HTTP_STATUS_CODE,
-  SEMATTRS_HTTP_TARGET,
-  SEMATTRS_HTTP_URL,
-  SEMATTRS_HTTP_USER_AGENT,
-  SEMATTRS_NET_HOST_IP,
-  SEMATTRS_NET_HOST_NAME,
-  SEMATTRS_NET_HOST_PORT,
-  SEMATTRS_NET_PEER_IP,
-  SEMATTRS_NET_PEER_PORT,
-  SEMATTRS_NET_PEER_NAME,
-  SEMATTRS_NET_TRANSPORT,
 } from '@opentelemetry/semantic-conventions';
-import {
+import type {
   ClientRequest,
-  IncomingHttpHeaders,
   IncomingMessage,
   OutgoingHttpHeader,
-  OutgoingHttpHeaders,
+  RequestOptions,
   ServerResponse,
-} from 'http';
-import { getRPCMetadata, RPCType } from '@opentelemetry/core';
-import {
-  DEFAULT_QUERY_STRINGS_TO_REDACT,
-  Err,
-  STR_REDACTED,
-  SYNTHETIC_BOT_NAMES,
-  SYNTHETIC_TEST_NAMES,
-} from './internal-types';
+} from 'node:http';
+import type { TLSSocket } from 'node:tls';
+import { redactQuery, STR_REDACTED } from '../http-url';
 import forwardedParse = require('forwarded-parse');
+import { SYNTHETIC_BOT_NAMES, SYNTHETIC_TEST_NAMES } from './internal-types';
 import {
-  HTTP_STATUS_TEXT,
-  HTTP_ERROR_NAME,
-  HTTP_ERROR_MESSAGE,
   ATTR_USER_AGENT_SYNTHETIC_TYPE,
   USER_AGENT_SYNTHETIC_TYPE_VALUE_TEST,
   USER_AGENT_SYNTHETIC_TYPE_VALUE_BOT,
 } from './semconv';
-import { SemconvStability } from '@opentelemetry/instrumentation';
 
-/**
- * Get an absolute url
- */
-export function getAbsoluteUrl(
-  req: ClientRequest,
-  redactedQueryParams: string[] = Array.from(DEFAULT_QUERY_STRINGS_TO_REDACT)
-): string {
-  const port = req.socket?.remotePort;
-  let path = req.path || '/';
-
-  const isDefaultPort = port === 80 || port === 443;
-  if (path.includes('?')) {
-    const [pathname, query] = path.split('?', 2);
-    const searchParams = new URLSearchParams(query);
-    const sensitiveParamsToRedact: string[] = redactedQueryParams || [];
-    for (const sensitiveParam of sensitiveParamsToRedact) {
-      if (
-        searchParams.has(sensitiveParam) &&
-        searchParams.get(sensitiveParam) !== ''
-      ) {
-        searchParams.set(sensitiveParam, STR_REDACTED);
-      }
-    }
-    const redactedQuery = searchParams.toString();
-    path = `${pathname}?${redactedQuery}`;
-  }
-
-  let authPart = '';
-  const hasAuth = Boolean(req.getHeader('authorization'));
-  if (hasAuth) {
-    authPart = `${STR_REDACTED}:${STR_REDACTED}@`;
-  }
-
-  const protocol = req.protocol || 'http:';
-  const base = `${protocol}//${authPart}${req.host}`;
-  return isDefaultPort ? `${base}${path}` : `${base}:${port}${path}`;
+// ClientRequest exposes the normalized host and method, but not the destination
+// port or whether credentials came from the URL or an Authorization header.
+export function getClientRequestOptions(args: unknown[]): RequestOptions {
+  const [input, overrides] = args;
+  const isUrl = typeof input === 'string' || input instanceof URL;
+  const url =
+    typeof input === 'string'
+      ? URL.parse(input)
+      : input instanceof URL
+        ? input
+        : undefined;
+  const raw = isUrl ? overrides : input;
+  const options = raw && typeof raw === 'object' ? (raw as RequestOptions) : {};
+  const {
+    host,
+    hostname = url?.hostname,
+    port = url?.port,
+    protocol = url?.protocol,
+    method,
+    auth = url?.username || url?.password,
+    defaultPort,
+    agent,
+  } = options;
+  return { host, hostname, port, protocol, method, auth, defaultPort, agent };
 }
 
-/**
- * Parse status code from HTTP response. [More details](https://github.com/open-telemetry/opentelemetry-specification/blob/master/specification/data-http.md#status)
- */
-export function parseResponseStatus(
-  upperBound: number,
-  statusCode?: number
-): SpanStatusCode {
-  // 1xx, 2xx, 3xx are OK on client and server
-  // 4xx is OK on server
-  if (statusCode && statusCode >= 100 && statusCode < upperBound) {
-    return SpanStatusCode.UNSET;
-  }
-
-  // All other codes are error
-  return SpanStatusCode.ERROR;
+function parsePort(value: unknown): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value))
+    return undefined;
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 0 && port <= 65535
+    ? port
+    : undefined;
 }
 
-/**
- * Sets the span with the error passed in params
- * @param {Span} span the span that need to be set
- * @param {Error} error error that will be set to span
- * @param {SemconvStability} semconvStability determines which semconv version to use
- */
-export const setSpanWithError = (
-  span: Span,
-  error: Err,
-  semconvStability: SemconvStability
-): void => {
-  const message = error.message;
-
-  if ((semconvStability & SemconvStability.OLD) === SemconvStability.OLD) {
-    span.setAttribute(HTTP_ERROR_NAME, error.name);
-    span.setAttribute(HTTP_ERROR_MESSAGE, message);
-  }
-
-  if (
-    (semconvStability & SemconvStability.STABLE) ===
-    SemconvStability.STABLE
-  ) {
-    span.setAttribute(ATTR_ERROR_TYPE, error.name);
-  }
-
-  span.setStatus({ code: SpanStatusCode.ERROR, message });
-  span.recordException(error);
-};
-
-/**
- * Adds attributes for request content-length and content-encoding HTTP headers
- * @param { IncomingMessage } Request object whose headers will be analyzed
- * @param { Attributes } Attributes object to be modified
- */
-export const setRequestContentLengthAttribute = (
-  request: IncomingMessage,
-  attributes: Attributes
-): void => {
-  const length = getContentLength(request.headers);
-  if (length === null) return;
-
-  if (isCompressed(request.headers)) {
-    attributes[SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH] = length;
-  } else {
-    attributes[SEMATTRS_HTTP_REQUEST_CONTENT_LENGTH_UNCOMPRESSED] = length;
-  }
-};
-
-function getContentLength(
-  headers: OutgoingHttpHeaders | IncomingHttpHeaders
-): number | null {
-  const contentLengthHeader = headers['content-length'];
-  if (contentLengthHeader === undefined) return null;
-
-  const contentLength = parseInt(contentLengthHeader as string, 10);
-  if (isNaN(contentLength)) return null;
-
-  return contentLength;
+function getClientPort(
+  options: RequestOptions,
+  protocol: string
+): number | undefined {
+  const agent = options.agent;
+  const agentPort =
+    agent && typeof agent === 'object' && 'defaultPort' in agent
+      ? agent.defaultPort
+      : undefined;
+  return parsePort(
+    options.port ||
+      options.defaultPort ||
+      agentPort ||
+      (protocol === 'https:' ? 443 : 80)
+  );
 }
 
-export const isCompressed = (
-  headers: OutgoingHttpHeaders | IncomingHttpHeaders
-): boolean => {
-  const encoding = headers['content-encoding'];
-
-  return !!encoding && encoding !== 'identity';
-};
-
-/**
- * Returns attributes related to the kind of HTTP protocol used
- * @param {string} [kind] Kind of HTTP protocol used: "1.0", "1.1", "2", "SPDY" or "QUIC".
- */
-export const setAttributesFromHttpKind = (
-  kind: string | undefined,
-  attributes: Attributes
-): void => {
-  if (kind) {
-    attributes[SEMATTRS_HTTP_FLAVOR] = kind;
-    if (kind.toUpperCase() !== 'QUIC') {
-      attributes[SEMATTRS_NET_TRANSPORT] = NETTRANSPORTVALUES_IP_TCP;
-    } else {
-      attributes[SEMATTRS_NET_TRANSPORT] = NETTRANSPORTVALUES_IP_UDP;
-    }
-  }
-};
-
-function getOutgoingRequestAttributesOnResponseOldSemconv(
-  request: ClientRequest,
-  response: IncomingMessage,
-  redactedQueryParams: string[] | undefined
+export function getClientErrorMetricAttributes(
+  args: unknown[],
+  protocol: string,
+  error: Error
 ): Attributes {
-  const socket = response.socket;
-
+  const options = getClientRequestOptions(args);
+  const port = getClientPort(options, options.protocol || protocol);
   const attributes: Attributes = {
-    [SEMATTRS_HTTP_URL]: getAbsoluteUrl(request, redactedQueryParams),
-    [SEMATTRS_NET_PEER_IP]: socket.remoteAddress,
-    [SEMATTRS_NET_PEER_PORT]: socket.remotePort,
-    [SEMATTRS_HTTP_STATUS_CODE]: response.statusCode,
-    [HTTP_STATUS_TEXT]: response.statusMessage || '',
-    [SEMATTRS_HTTP_FLAVOR]: response.httpVersion,
-    [SEMATTRS_NET_TRANSPORT]: NETTRANSPORTVALUES_IP_TCP,
+    [ATTR_HTTP_REQUEST_METHOD]: normalizeMethod(
+      typeof options.method === 'string' ? options.method : undefined
+    ),
+    [ATTR_SERVER_ADDRESS]:
+      typeof options.hostname === 'string'
+        ? options.hostname
+        : typeof options.host === 'string'
+          ? options.host
+          : 'localhost',
+    [ATTR_ERROR_TYPE]: error.name,
   };
+  if (port !== undefined) attributes[ATTR_SERVER_PORT] = port;
+  return attributes;
+}
 
-  const length = getContentLength(response.headers);
-
-  if (length === null) {
-    return attributes;
-  }
-
-  if (isCompressed(response.headers)) {
-    attributes[SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH] = length;
+function getClientUrl(
+  request: ClientRequest,
+  host: string,
+  port: number | undefined,
+  hasAuth: boolean,
+  redactedQueryParams?: string[]
+): string | undefined {
+  const protocol = request.protocol || 'http:';
+  const urlHost =
+    host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const defaultPort = protocol === 'https:' ? 443 : 80;
+  const authority =
+    port === undefined || port === defaultPort ? urlHost : `${urlHost}:${port}`;
+  let origin = `${protocol}//${authority}`;
+  let path = request.path || '/';
+  // A forward proxy can rewrite the request-target into absolute form.
+  if (/^https?:\/\//i.test(path)) {
+    const target = URL.parse(path);
+    if (!target) return undefined;
+    hasAuth ||= Boolean(target.username || target.password);
+    origin = target.origin;
+    path = target.pathname + target.search;
   } else {
-    attributes[SEMATTRS_HTTP_RESPONSE_CONTENT_LENGTH_UNCOMPRESSED] = length;
+    const fragment = path.indexOf('#');
+    if (fragment !== -1) path = path.slice(0, fragment);
+    if (!path.startsWith('/')) path = '/' + path;
   }
-
-  return attributes;
-}
-
-function getOutgoingRequestAttributesOnResponseNewSemconv(
-  request: ClientRequest,
-  response: IncomingMessage,
-  redactedQueryParams: string[] | undefined
-): Attributes {
-  const socket = response.socket;
-  return {
-    [ATTR_URL_FULL]: getAbsoluteUrl(request, redactedQueryParams),
-    [ATTR_HTTP_RESPONSE_STATUS_CODE]: response.statusCode,
-    [ATTR_NETWORK_PEER_ADDRESS]: socket.remoteAddress,
-    [ATTR_NETWORK_PEER_PORT]: socket.remotePort,
-    [ATTR_NETWORK_PROTOCOL_VERSION]: response.httpVersion,
-  };
-}
-
-/**
- * Returns outgoing request attributes scoped to the response data
- * @param {IncomingMessage} response the response object
- * @param {SemconvStability} semconvStability determines which semconv version to use
- */
-export const getOutgoingRequestAttributesOnResponse = (
-  request: ClientRequest,
-  response: IncomingMessage,
-  semconvStability: SemconvStability,
-  redactedQueryParams: string[] | undefined
-): Attributes => {
-  if (semconvStability === SemconvStability.OLD) {
-    return getOutgoingRequestAttributesOnResponseOldSemconv(
-      request,
-      response,
-      redactedQueryParams
-    );
-  }
-
-  if (semconvStability === SemconvStability.STABLE) {
-    return getOutgoingRequestAttributesOnResponseNewSemconv(
-      request,
-      response,
-      redactedQueryParams
-    );
-  }
-
-  const oldAttributes = getOutgoingRequestAttributesOnResponseOldSemconv(
-    request,
-    response,
-    redactedQueryParams
-  );
-  const newAttributes = getOutgoingRequestAttributesOnResponseNewSemconv(
-    request,
-    response,
-    redactedQueryParams
-  );
-  return Object.assign(oldAttributes, newAttributes);
-};
-
-function getOutgoingRequestAttributesOldSemconv(
-  request: ClientRequest,
-  redactedQueryParams: string[] | undefined
-): Attributes {
-  const userAgent = request.getHeader('user-agent');
-  const hostHeader = request.getHeader('host');
-
-  return {
-    [SEMATTRS_HTTP_METHOD]: request.method,
-    [SEMATTRS_HTTP_TARGET]: request.path || '/',
-    [SEMATTRS_NET_PEER_NAME]: request.host,
-    [SEMATTRS_HTTP_HOST]: hostHeader,
-    [SEMATTRS_HTTP_USER_AGENT]: userAgent,
-    [SEMATTRS_HTTP_URL]: getAbsoluteUrl(request, redactedQueryParams),
-  };
-}
-
-function getOutgoingRequestAttributesNewSemconv(
-  request: ClientRequest,
-  enableSyntheticSourceDetection: boolean,
-  redactedQueryParams: string[] | undefined
-): Attributes {
-  let port: number | undefined;
-  const userAgent = request.getHeader('user-agent');
-  const hostHeader = request.getHeader('host');
-  if (typeof hostHeader === 'string') {
-    const portString = hostHeader.substring(hostHeader.indexOf(':') + 1);
-    port = Number(portString);
-  }
-  const method = request.method ?? 'GET';
-  const normalizedMethod = normalizeMethod(method);
-  const attributes: Attributes = {};
-  Object.assign(attributes, {
-    // Required attributes
-    [ATTR_HTTP_REQUEST_METHOD]: normalizedMethod,
-    [ATTR_SERVER_ADDRESS]: request.host,
-    [ATTR_SERVER_PORT]: port,
-    [ATTR_URL_FULL]: getAbsoluteUrl(request, redactedQueryParams),
-    [ATTR_USER_AGENT_ORIGINAL]: userAgent,
-    //[ATTR_URL_FULL]: `${request.protocol}//${request.host}${request.path}`,
-    // leaving out protocol version, it is not yet negotiated
-    // leaving out protocol name, it is only required when protocol version is set
-    // retries and redirects not supported
-
-    // Opt-in attributes left off for now
-  });
-  // conditionally required if request method required case normalization
-  if (method !== normalizedMethod) {
-    attributes[ATTR_HTTP_REQUEST_METHOD_ORIGINAL] = method;
-  }
-  if (enableSyntheticSourceDetection && userAgent) {
-    attributes[ATTR_USER_AGENT_SYNTHETIC_TYPE] = getSyntheticType(userAgent);
-  }
-  return attributes;
+  if (hasAuth)
+    origin = origin.replace('//', `//${STR_REDACTED}:${STR_REDACTED}@`);
+  const query = path.indexOf('?');
+  if (query !== -1)
+    path = `${path.slice(0, query)}?${redactQuery(path.slice(query + 1), redactedQueryParams)}`;
+  return origin + path;
 }
 
 export function getOutgoingRequestAttributes(
   request: ClientRequest,
-  semconvStability: SemconvStability,
-  redactedQueryParams: string[] | undefined,
-  enableSyntheticSourceDetection: boolean
+  options: RequestOptions | undefined,
+  redactedQueryParams?: string[],
+  enableSyntheticSourceDetection = false
 ): Attributes {
-  if (semconvStability === SemconvStability.OLD) {
-    return getOutgoingRequestAttributesOldSemconv(request, redactedQueryParams);
-  }
-
-  if (semconvStability === SemconvStability.STABLE) {
-    return getOutgoingRequestAttributesNewSemconv(
+  const protocol = request.protocol || 'http:';
+  const host = request.host || 'localhost';
+  // Requests constructed directly can reach the channel without going through http.request/get.
+  const hostHeader = request.getHeader('host');
+  const port = options
+    ? getClientPort(options, protocol)
+    : (parsePort(
+        typeof hostHeader === 'string'
+          ? parseHostHeader(hostHeader, protocol.slice(0, -1)).port
+          : undefined
+      ) ?? getClientPort({}, protocol));
+  const method =
+    typeof options?.method === 'string' ? options.method : request.method;
+  const normalizedMethod = normalizeMethod(method);
+  const userAgent = request.getHeader('user-agent');
+  const attributes: Attributes = {
+    [ATTR_HTTP_REQUEST_METHOD]: normalizedMethod,
+    [ATTR_SERVER_ADDRESS]: host,
+    [ATTR_SERVER_PORT]: port,
+    [ATTR_URL_FULL]: getClientUrl(
       request,
-      enableSyntheticSourceDetection,
+      host,
+      port,
+      Boolean(options?.auth),
       redactedQueryParams
-    );
-  }
+    ),
+    [ATTR_USER_AGENT_ORIGINAL]: userAgent,
+  };
+  if (method !== normalizedMethod)
+    attributes[ATTR_HTTP_REQUEST_METHOD_ORIGINAL] = method;
+  if (enableSyntheticSourceDetection && userAgent)
+    attributes[ATTR_USER_AGENT_SYNTHETIC_TYPE] = getSyntheticType(userAgent);
+  return attributes;
+}
 
-  return Object.assign(
-    getOutgoingRequestAttributesOldSemconv(request, redactedQueryParams),
-    getOutgoingRequestAttributesNewSemconv(
-      request,
-      enableSyntheticSourceDetection,
-      redactedQueryParams
-    )
+export function parseResponseStatus(
+  kind: SpanKind,
+  statusCode?: number
+): SpanStatusCode {
+  const upperBound = kind === SpanKind.CLIENT ? 400 : 500;
+  return statusCode != null && statusCode >= 100 && statusCode < upperBound
+    ? SpanStatusCode.UNSET
+    : SpanStatusCode.ERROR;
+}
+
+function getResponseAttributes(
+  kind: SpanKind,
+  statusCode?: number
+): Attributes {
+  const attributes: Attributes = {};
+  if (statusCode !== undefined) {
+    attributes[ATTR_HTTP_RESPONSE_STATUS_CODE] = statusCode;
+    if (
+      statusCode >= (kind === SpanKind.CLIENT ? 400 : 500) &&
+      statusCode < 600
+    ) {
+      attributes[ATTR_ERROR_TYPE] = String(statusCode);
+    }
+  }
+  return attributes;
+}
+
+export function setSpanWithError(span: Span, error: Error): void {
+  span.setAttribute(ATTR_ERROR_TYPE, error.name);
+  span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+  span.recordException(error);
+}
+
+export function getOutgoingResponseMetricAttributes(
+  response: IncomingMessage
+): Attributes {
+  const attributes = getResponseAttributes(
+    SpanKind.CLIENT,
+    response.statusCode
   );
+  if (response.socket)
+    attributes[ATTR_NETWORK_PROTOCOL_VERSION] = response.httpVersion;
+  return attributes;
 }
 
 function parseHostHeader(
@@ -525,10 +377,6 @@ function getServerAddress(
   return null;
 }
 
-/**
- * Get server.address and port according to http semconv 1.27
- * https://github.com/open-telemetry/semantic-conventions/blob/bf0a2c1134f206f034408b201dbec37960ed60ec/docs/http/http-spans.md#setting-serveraddress-and-serverport-attributes
- */
 export function getRemoteClientAddress(
   request: IncomingMessage
 ): string | null {
@@ -536,16 +384,24 @@ export function getRemoteClientAddress(
   if (forwardedHeader) {
     for (const entry of parseForwardedHeader(forwardedHeader)) {
       if (entry.for) {
-        return entry.for;
+        return removePortFromAddress(entry.for);
       }
     }
   }
 
   const xForwardedFor = request.headers['x-forwarded-for'];
-  if (typeof xForwardedFor === 'string') {
-    return xForwardedFor;
-  } else if (Array.isArray(xForwardedFor)) {
-    return xForwardedFor[0];
+  if (xForwardedFor) {
+    let xForwardedForVal;
+    if (typeof xForwardedFor === 'string') {
+      xForwardedForVal = xForwardedFor;
+    } else if (Array.isArray(xForwardedFor)) {
+      xForwardedForVal = xForwardedFor[0];
+    }
+
+    if (typeof xForwardedForVal === 'string') {
+      xForwardedForVal = xForwardedForVal.split(',')[0].trim();
+      return removePortFromAddress(xForwardedForVal);
+    }
   }
 
   const remote = request.socket.remoteAddress;
@@ -556,77 +412,36 @@ export function getRemoteClientAddress(
   return null;
 }
 
-function getInfoFromIncomingMessage(
-  component: 'http' | 'https',
-  request: IncomingMessage,
-  logger: DiagLogger
-): { pathname?: string; search?: string; toString: () => string } {
+function removePortFromAddress(input: string): string {
+  // This function can be replaced with SocketAddress.parse() once the minimum
+  // supported Node.js version allows it.
   try {
-    const host = request.headers.host;
-    if (host) {
-      return new URL(request.url ?? '/', `${component}://${host}`);
-    } else {
-      const unsafeParsedUrl = new URL(
-        request.url ?? '/',
-        // using localhost as a workaround to still use the URL constructor for parsing
-        `${component}://localhost`
-      );
-      // since we use localhost as a workaround, ensure we hide the rest of the properties to avoid
-      // our workaround leaking though.
-      return {
-        pathname: unsafeParsedUrl.pathname,
-        search: unsafeParsedUrl.search,
-        toString: function () {
-          // we cannot use the result of unsafeParsedUrl.toString as it's potentially wrong.
-          return unsafeParsedUrl.pathname + unsafeParsedUrl.search;
-        },
-      };
+    const { hostname: address } = new URL(`http://${input}`);
+
+    if (address.startsWith('[') && address.endsWith(']')) {
+      return address.slice(1, -1);
     }
-  } catch (e) {
-    // something is wrong, use undefined - this *should* never happen, logging
-    // for troubleshooting in case it does happen.
-    logger.verbose('Unable to get URL from request', e);
-    return {};
+
+    return address;
+  } catch {
+    return input;
   }
 }
 
-/**
- * Returns incoming request attributes scoped to the request data
- * @param {IncomingMessage} request the request object
- * @param {{ component: string, serverName?: string, hookAttributes?: Attributes }} options used to pass data needed to create attributes
- * @param {SemconvStability} semconvStability determines which semconv version to use
- */
-export const getIncomingRequestAttributes = (
+export function getIncomingRequestAttributes(
   request: IncomingMessage,
   options: {
-    serverName?: string;
     hookAttributes?: Attributes;
-    semconvStability: SemconvStability;
-    enableSyntheticSourceDetection: boolean;
+    enableSyntheticSourceDetection?: boolean;
+    redactedQueryParamsServer?: string[];
   },
   logger: DiagLogger
-): Attributes => {
-  const headers = request.headers;
-  const userAgent = headers['user-agent'];
-  const ips = headers['x-forwarded-for'];
-  const httpVersion = request.httpVersion;
-  const host = headers.host || 'localhost';
-
-  const hostnameEnd = host.lastIndexOf(':');
-  const hostname = hostnameEnd >= 0 ? host.substring(0, hostnameEnd) : host;
-
-  const method = request.method;
-  const normalizedMethod = normalizeMethod(method);
-
-  const scheme =
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (request.socket as any)['encrypted'] === true ? 'https' : 'http';
+): Attributes {
+  const scheme = (request.socket as TLSSocket).encrypted ? 'https' : 'http';
   const serverAddress = getServerAddress(request, scheme);
-  const serverName = options.serverName;
-
-  const remoteClientAddress = getRemoteClientAddress(request);
-
-  const newAttributes: Attributes = {
+  const normalizedMethod = normalizeMethod(request.method);
+  const userAgent = request.headers['user-agent'];
+  const attributes: Attributes = {
     [ATTR_HTTP_REQUEST_METHOD]: normalizedMethod,
     [ATTR_URL_SCHEME]: scheme,
     [ATTR_SERVER_ADDRESS]: serverAddress?.host,
@@ -635,159 +450,61 @@ export const getIncomingRequestAttributes = (
     [ATTR_NETWORK_PROTOCOL_VERSION]: request.httpVersion,
     [ATTR_USER_AGENT_ORIGINAL]: userAgent,
   };
-
-  const parsedUrl = getInfoFromIncomingMessage(scheme, request, logger);
-
-  if (parsedUrl?.pathname !== null) {
-    newAttributes[ATTR_URL_PATH] = parsedUrl.pathname;
+  const url = URL.parse(
+    request.url ?? '/',
+    `${scheme}://${request.headers.host || 'localhost'}`
+  );
+  if (url) {
+    attributes[ATTR_URL_PATH] = url.pathname;
+    if (url.search)
+      attributes[ATTR_URL_QUERY] = redactQuery(
+        url.search,
+        options.redactedQueryParamsServer
+      );
+  } else {
+    logger.verbose('Unable to get URL from request');
   }
+  const clientAddress = getRemoteClientAddress(request);
+  if (clientAddress !== null) attributes[ATTR_CLIENT_ADDRESS] = clientAddress;
+  const port = parsePort(serverAddress?.port);
+  if (port !== undefined) attributes[ATTR_SERVER_PORT] = port;
+  if (request.method !== normalizedMethod)
+    attributes[ATTR_HTTP_REQUEST_METHOD_ORIGINAL] = request.method;
+  if (options.enableSyntheticSourceDetection && userAgent)
+    attributes[ATTR_USER_AGENT_SYNTHETIC_TYPE] = getSyntheticType(userAgent);
+  return Object.assign(attributes, options.hookAttributes);
+}
 
-  if (remoteClientAddress !== null) {
-    newAttributes[ATTR_CLIENT_ADDRESS] = remoteClientAddress;
-  }
-
-  if (serverAddress && serverAddress.port !== null) {
-    newAttributes[ATTR_SERVER_PORT] = Number(serverAddress.port);
-  }
-
-  // conditionally required if request method required case normalization
-  if (method !== normalizedMethod) {
-    newAttributes[ATTR_HTTP_REQUEST_METHOD_ORIGINAL] = method;
-  }
-  if (options.enableSyntheticSourceDetection && userAgent) {
-    newAttributes[ATTR_USER_AGENT_SYNTHETIC_TYPE] = getSyntheticType(userAgent);
-  }
-  const oldAttributes: Attributes = {
-    [SEMATTRS_HTTP_URL]: parsedUrl.toString(),
-    [SEMATTRS_HTTP_HOST]: host,
-    [SEMATTRS_NET_HOST_NAME]: hostname,
-    [SEMATTRS_HTTP_METHOD]: method,
-    [SEMATTRS_HTTP_SCHEME]: scheme,
-  };
-
-  if (typeof ips === 'string') {
-    oldAttributes[SEMATTRS_HTTP_CLIENT_IP] = ips.split(',')[0];
-  }
-
-  if (typeof serverName === 'string') {
-    oldAttributes[SEMATTRS_HTTP_SERVER_NAME] = serverName;
-  }
-
-  if (parsedUrl?.pathname) {
-    oldAttributes[SEMATTRS_HTTP_TARGET] =
-      parsedUrl?.pathname + parsedUrl?.search || '/';
-  }
-
-  if (userAgent !== undefined) {
-    oldAttributes[SEMATTRS_HTTP_USER_AGENT] = userAgent;
-  }
-  setRequestContentLengthAttribute(request, oldAttributes);
-  setAttributesFromHttpKind(httpVersion, oldAttributes);
-
-  switch (options.semconvStability) {
-    case SemconvStability.STABLE:
-      return Object.assign(newAttributes, options.hookAttributes);
-    case SemconvStability.OLD:
-      return Object.assign(oldAttributes, options.hookAttributes);
-  }
-
-  return Object.assign(oldAttributes, newAttributes, options.hookAttributes);
-};
-
-/**
- * Returns incoming request attributes scoped to the response data
- * @param {(ServerResponse & { socket: Socket; })} response the response object
- */
-export const getIncomingRequestAttributesOnResponse = (
-  request: IncomingMessage,
+export function getIncomingRequestAttributesOnResponse(
   response: ServerResponse,
-  semconvStability: SemconvStability
-): Attributes => {
-  // take socket from the request,
-  // since it may be detached from the response object in keep-alive mode
-  const { socket } = request;
-  const { statusCode, statusMessage } = response;
-
-  const newAttributes: Attributes = {
-    [ATTR_HTTP_RESPONSE_STATUS_CODE]: statusCode,
-  };
-
-  const rpcMetadata = getRPCMetadata(context.active());
-  const oldAttributes: Attributes = {};
-  if (socket) {
-    const { localAddress, localPort, remoteAddress, remotePort } = socket;
-    oldAttributes[SEMATTRS_NET_HOST_IP] = localAddress;
-    oldAttributes[SEMATTRS_NET_HOST_PORT] = localPort;
-    oldAttributes[SEMATTRS_NET_PEER_IP] = remoteAddress;
-    oldAttributes[SEMATTRS_NET_PEER_PORT] = remotePort;
-  }
-  oldAttributes[SEMATTRS_HTTP_STATUS_CODE] = statusCode;
-  oldAttributes[HTTP_STATUS_TEXT] = (statusMessage || '').toUpperCase();
-
+  requestContext = context.active()
+): Attributes {
+  const attributes = getResponseAttributes(
+    SpanKind.SERVER,
+    response.headersSent ? response.statusCode : undefined
+  );
+  const rpcMetadata = getRPCMetadata(requestContext);
   if (rpcMetadata?.type === RPCType.HTTP && rpcMetadata.route !== undefined) {
-    oldAttributes[SEMATTRS_HTTP_ROUTE] = rpcMetadata.route;
-    newAttributes[ATTR_HTTP_ROUTE] = rpcMetadata.route;
+    attributes[ATTR_HTTP_ROUTE] = rpcMetadata.route;
   }
-
-  switch (semconvStability) {
-    case SemconvStability.STABLE:
-      return newAttributes;
-    case SemconvStability.OLD:
-      return oldAttributes;
-  }
-
-  return Object.assign(oldAttributes, newAttributes);
-};
-
-/**
- * Returns incoming request Metric attributes scoped to the request data
- * @param {Attributes} spanAttributes the span attributes
- */
-export const getIncomingStableRequestMetricAttributesOnResponse = (
-  spanAttributes: Attributes
-): Attributes => {
-  const metricAttributes: Attributes = {};
-  if (spanAttributes[ATTR_HTTP_ROUTE] !== undefined) {
-    metricAttributes[ATTR_HTTP_ROUTE] = spanAttributes[ATTR_HTTP_ROUTE];
-  }
-
-  // required if and only if one was sent, same as span requirement
-  if (spanAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE]) {
-    metricAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE] =
-      spanAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE];
-  }
-  return metricAttributes;
-};
+  return attributes;
+}
 
 export function headerCapture(type: 'request' | 'response', headers: string[]) {
-  const normalizedHeaders = new Map<string, string>();
-  for (let i = 0, len = headers.length; i < len; i++) {
-    const capturedHeader = headers[i].toLowerCase();
-    normalizedHeaders.set(capturedHeader, capturedHeader.replace(/-/g, '_'));
-  }
-
+  const names = new Set(headers.map((header) => header.toLowerCase()));
   return (
-    span: Span,
-    getHeader: (key: string) => undefined | string | string[] | number
-  ) => {
-    for (const capturedHeader of normalizedHeaders.keys()) {
-      const value = getHeader(capturedHeader);
-
-      if (value === undefined) {
-        continue;
-      }
-
-      const normalizedHeader = normalizedHeaders.get(capturedHeader);
-      const key = `http.${type}.header.${normalizedHeader}`;
-
-      if (typeof value === 'string') {
-        span.setAttribute(key, [value]);
-      } else if (Array.isArray(value)) {
-        span.setAttribute(key, value);
-      } else {
-        span.setAttribute(key, [value]);
+    getHeader: (name: string) => OutgoingHttpHeader | undefined
+  ): Attributes => {
+    const attributes: Attributes = {};
+    for (const name of names) {
+      const value = getHeader(name);
+      if (value !== undefined) {
+        attributes[`http.${type}.header.${name}`] = Array.isArray(value)
+          ? value
+          : [String(value)];
       }
     }
+    return attributes;
   };
 }
 
@@ -804,10 +521,13 @@ const KNOWN_METHODS = new Set([
 
   // PATCH from https://www.rfc-editor.org/rfc/rfc5789.html
   'PATCH',
+
+  // QUERY from https://datatracker.ietf.org/doc/draft-ietf-httpbis-safe-method-w-body/
+  'QUERY',
 ]);
 
 function normalizeMethod(method?: string | null) {
-  if (!method) {
+  if (method == null) {
     return 'GET';
   }
 
@@ -827,49 +547,9 @@ function parseForwardedHeader(header: string): Record<string, string>[] {
   }
 }
 
-/**
- * Returns incoming request Metric attributes scoped to the request data
- * @param {Attributes} spanAttributes the span attributes
- * @param {{ component: string }} options used to pass data needed to create attributes
- */
-export const getIncomingRequestMetricAttributes = (
-  spanAttributes: Attributes
-): Attributes => {
-  const metricAttributes: Attributes = {};
-  metricAttributes[SEMATTRS_HTTP_SCHEME] = spanAttributes[SEMATTRS_HTTP_SCHEME];
-  metricAttributes[SEMATTRS_HTTP_METHOD] = spanAttributes[SEMATTRS_HTTP_METHOD];
-  metricAttributes[SEMATTRS_NET_HOST_NAME] =
-    spanAttributes[SEMATTRS_NET_HOST_NAME];
-  metricAttributes[SEMATTRS_HTTP_FLAVOR] = spanAttributes[SEMATTRS_HTTP_FLAVOR];
-  //TODO: http.target attribute, it should substitute any parameters to avoid high cardinality.
-  return metricAttributes;
-};
-
-/**
- * Returns incoming request Metric attributes scoped to the request data
- * @param {Attributes} spanAttributes the span attributes
- */
-export const getIncomingRequestMetricAttributesOnResponse = (
-  spanAttributes: Attributes
-): Attributes => {
-  const metricAttributes: Attributes = {};
-  metricAttributes[SEMATTRS_HTTP_STATUS_CODE] =
-    spanAttributes[SEMATTRS_HTTP_STATUS_CODE];
-  metricAttributes[SEMATTRS_NET_HOST_PORT] =
-    spanAttributes[SEMATTRS_NET_HOST_PORT];
-  if (spanAttributes[ATTR_HTTP_ROUTE] !== undefined) {
-    metricAttributes[ATTR_HTTP_ROUTE] = spanAttributes[ATTR_HTTP_ROUTE];
-  }
-  return metricAttributes;
-};
-
-/**
- * Returns the type of synthetic source based on the user agent
- * @param {OutgoingHttpHeader} userAgent the user agent string
- */
 const getSyntheticType = (
   userAgent: OutgoingHttpHeader
-): AttributeValue | undefined => {
+): string | undefined => {
   const userAgentString: string = String(userAgent).toLowerCase();
   for (const name of SYNTHETIC_TEST_NAMES) {
     if (userAgentString.includes(name)) {
@@ -882,53 +562,4 @@ const getSyntheticType = (
     }
   }
   return;
-};
-
-/**
- * Returns outgoing request Metric attributes scoped to the request data
- * @param {Attributes} spanAttributes the span attributes
- */
-export const getOutgoingRequestMetricAttributes = (
-  spanAttributes: Attributes
-): Attributes => {
-  const metricAttributes: Attributes = {};
-  metricAttributes[SEMATTRS_HTTP_METHOD] = spanAttributes[SEMATTRS_HTTP_METHOD];
-  metricAttributes[SEMATTRS_NET_PEER_NAME] =
-    spanAttributes[SEMATTRS_NET_PEER_NAME];
-  //TODO: http.url attribute, it should substitute any parameters to avoid high cardinality.
-  return metricAttributes;
-};
-
-/**
- * Returns outgoing request Metric attributes scoped to the response data
- * @param {Attributes} spanAttributes the span attributes
- */
-export const getOutgoingRequestMetricAttributesOnResponse = (
-  spanAttributes: Attributes
-): Attributes => {
-  const metricAttributes: Attributes = {};
-  metricAttributes[SEMATTRS_NET_PEER_PORT] =
-    spanAttributes[SEMATTRS_NET_PEER_PORT];
-  metricAttributes[SEMATTRS_HTTP_STATUS_CODE] =
-    spanAttributes[SEMATTRS_HTTP_STATUS_CODE];
-  metricAttributes[SEMATTRS_HTTP_FLAVOR] = spanAttributes[SEMATTRS_HTTP_FLAVOR];
-
-  return metricAttributes;
-};
-
-export const getOutgoingStableRequestMetricAttributesOnResponse = (
-  spanAttributes: Attributes
-): Attributes => {
-  const metricAttributes: Attributes = {};
-
-  if (spanAttributes[ATTR_NETWORK_PROTOCOL_VERSION]) {
-    metricAttributes[ATTR_NETWORK_PROTOCOL_VERSION] =
-      spanAttributes[ATTR_NETWORK_PROTOCOL_VERSION];
-  }
-
-  if (spanAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE]) {
-    metricAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE] =
-      spanAttributes[ATTR_HTTP_RESPONSE_STATUS_CODE];
-  }
-  return metricAttributes;
 };

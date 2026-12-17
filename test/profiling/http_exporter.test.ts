@@ -67,7 +67,7 @@ describe('profiling OTLP HTTP exporter', () => {
     const [log] = logs;
 
     assert.deepStrictEqual(log.resource.attributes, {
-      'telemetry.sdk.language': 'node',
+      'telemetry.sdk.language': 'nodejs',
       'telemetry.sdk.version': OTEL_SDK_VERSION,
       xyz: 'foo',
     });
@@ -101,7 +101,7 @@ describe('profiling OTLP HTTP exporter', () => {
     const [log] = logs;
 
     assert.deepStrictEqual(log.resource.attributes, {
-      'telemetry.sdk.language': 'node',
+      'telemetry.sdk.language': 'nodejs',
       'telemetry.sdk.version': OTEL_SDK_VERSION,
       xyz: 'foo',
     });
