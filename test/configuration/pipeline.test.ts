@@ -25,6 +25,7 @@ import {
   ROOT_CONTEXT,
   SeverityNumber,
   trace,
+  TraceFlags,
 } from '@opentelemetry/api';
 import { config } from '@opentelemetry/api-config';
 import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
@@ -43,6 +44,7 @@ test('file configuration drives instrumentation and all three OTLP/HTTP exports'
   process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'grpc';
   process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT =
     'http://from-env.invalid/traces';
+  process.env.OTEL_TRACES_SAMPLER = 'always_off';
   const origin = 'http://collector.test:4318';
   writeFileSync(
     process.env.OTEL_CONFIG_FILE,
@@ -139,10 +141,23 @@ instrumentation/development:
         .getInstrumentationConfig(http.instrumentationName)
         .require_parent_for_outgoing_spans
     );
-    const span = trace.getTracer('test').startSpan('file-span');
+    const unsampledRemoteParent = trace.setSpanContext(ROOT_CONTEXT, {
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      spanId: '00f067aa0ba902b7',
+      traceFlags: TraceFlags.NONE,
+      isRemote: true,
+    });
+    const span = trace
+      .getTracer('test')
+      .startSpan('file-span', {}, unsampledRemoteParent);
     const carrier: Record<string, string> = {};
     propagation.inject(trace.setSpan(ROOT_CONTEXT, span), carrier);
     span.end();
+    assert.equal(
+      span.spanContext().traceFlags & TraceFlags.SAMPLED,
+      TraceFlags.SAMPLED,
+      'YAML without a sampler samples children of unsampled parents'
+    );
     assert.equal(carrier.traceparent.split('-')[2], span.spanContext().spanId);
     logs.getLogger('test').emit({ body: 'file-log' });
     metrics.getMeter('test').createCounter('file.counter').add(1);

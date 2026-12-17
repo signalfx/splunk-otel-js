@@ -65,9 +65,8 @@ describe('tracing via config file', () => {
     loadAndSetExampleConfig();
   });
 
-  it('uses the parent-based default and composes always_record with a nested sampler', (t) => {
+  it('composes always_record with a nested sampler and configures the ID generator', (t) => {
     t.after(resetConfiguration);
-    setGlobalConfiguration(parseConfigYaml('file_format: "1.2"'));
     const decision = (sampler: Sampler) =>
       sampler.shouldSample(
         otel.ROOT_CONTEXT,
@@ -77,7 +76,6 @@ describe('tracing via config file', () => {
         {},
         []
       ).decision;
-    assert.ok(configGetSampler() instanceof ParentBasedSampler);
     setGlobalConfiguration(
       parseConfigYaml(`
 file_format: "1.2"

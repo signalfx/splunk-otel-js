@@ -366,10 +366,8 @@ export function configGetUriParameterCapture(): string[] {
 }
 
 export function configGetSampler(): Sampler | undefined {
-  if (!globalConfiguration) return undefined;
-  return makeSampler(
-    globalConfiguration.tracer_provider?.sampler ?? { parent_based: null }
-  );
+  const sampler = globalConfiguration?.tracer_provider?.sampler;
+  return sampler === undefined ? undefined : makeSampler(sampler);
 }
 
 export function getConfigLogger() {
