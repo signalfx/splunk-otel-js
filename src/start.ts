@@ -104,8 +104,9 @@ function isFeatureEnabled<T>(
   return option ?? parseEnvBooleanString(getNonEmptyConfigVar(envVar)) ?? def;
 }
 
-export const start = (options: Partial<Options> = {}) =>
+export const start = (options: Partial<Options> = {}) => {
   startSdk(options, false);
+};
 
 export const startAutoInstrumentation = () => startSdk({}, true);
 
@@ -149,20 +150,21 @@ function startSdk(options: Partial<Options>, autoInstrument: boolean) {
         `Invalid OpenTelemetry configuration file ${configFilePath}: ${error instanceof Error ? error.message : error}`
       );
     }
-    if (configuration.disabled === true) return;
+    if (configuration.disabled === true) return false;
   }
 
   if (autoInstrument) {
     const packages = configuration
       ? configuration.distribution?.splunk?.package_name_filter
       : getEnvArray('SPLUNK_AUTOINSTRUMENT_PACKAGE_NAMES');
-    if (packages && !packages.includes(defaultServiceName())) return;
+    if (packages && !packages.includes(defaultServiceName())) return false;
   }
 
   if (configuration) setGlobalConfiguration(configuration);
   try {
     configureDiagnostics(getNonEmptyConfigVar('OTEL_LOG_LEVEL'));
     startSignals(options);
+    return true;
   } catch (error) {
     void stop().catch((err) =>
       diag.warn('Error shutting down after SDK startup failed', err)

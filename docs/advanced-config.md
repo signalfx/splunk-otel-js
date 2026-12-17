@@ -229,6 +229,10 @@ For a complete Splunk example with TLS, sampler settings, metric views, profilin
 
 This distribution supports OTLP/HTTP with protobuf or JSON, console exporters and periodic metric readers. To migrate a YAML file, replace `otlp_grpc` with `otlp_http` and use a full HTTP signal endpoint such as `http://collector:4318/v1/traces`. Some schema settings have no corresponding Node.js implementation, including OTLP request and response size limits, unlimited OTLP export timeouts, attribute value depth limits, metric exemplars and composable metric views. Logger filtering is supported. Per-scope tracer and meter configuration and pull metric readers are unavailable. [Upstream language support](https://github.com/open-telemetry/opentelemetry-configuration/blob/v1.2.0/language-support-status.md)
 
+## Upgrading to 5.x
+
+Import `ConsoleMetricExporter` and `getInstrumentations` from `@splunk/otel`. The legacy `@splunk/otel/lib/instrumentations` path also exports `getInstrumentations`. Node reports `ERR_PACKAGE_PATH_NOT_EXPORTED` for all other `@splunk/otel/lib/...` imports.
+
 ### Migrating from signal-specific start and stop functions (no longer available starting from 5.0)
 
 Replace calls to `startMetrics()`, `startProfiling()`, and `startTracing()` with a single `start()` call. Replace `stopTracing()` with `stop()`, which shuts down the signals started by `start()`.

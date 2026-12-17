@@ -16,4 +16,4 @@
 
 import { startAutoInstrumentation } from './start';
 
-startAutoInstrumentation();
+export const started = startAutoInstrumentation();

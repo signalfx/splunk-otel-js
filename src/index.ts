@@ -19,6 +19,7 @@ export {
   ConsoleMetricExporterOptions,
 } from './metrics/ConsoleMetricExporter';
 export { start, stop } from './start';
+export { getInstrumentations } from './instrumentations';
 export { listEnvVars } from './utils';
 export type {
   StartSecureappOptions,

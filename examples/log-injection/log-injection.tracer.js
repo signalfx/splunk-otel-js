@@ -1,4 +1,4 @@
-const { getInstrumentations } = require('@splunk/otel/lib/instrumentations');
+const { getInstrumentations, start } = require('@splunk/otel');
 const { PinoInstrumentation } = require('@opentelemetry/instrumentation-pino');
 
 // an example logHook to add common resource attributes to every log message
@@ -15,7 +15,7 @@ const logHook = (span, logRecord) => {
   }
 };
 
-require('@splunk/otel').start({
+start({
   serviceName: 'example',
   tracing: {
     instrumentations: [
