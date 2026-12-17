@@ -547,7 +547,8 @@ describe(
       const handle = start({ onlyFilteredStacktraces: true });
       selectTrace(t, handle, firstSpan.traceId);
       manager.with(firstContext, function acceptedBeforeRemoval() {
-        spin();
+        // Give Windows more time to service the interrupt before removing the filter.
+        spin(process.platform === 'win32' ? 150 : 75);
       });
       manager.with(secondContext, function neverAccepted() {
         spin();
