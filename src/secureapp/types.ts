@@ -17,8 +17,8 @@
 import type {
   SecureAppInstrumentation,
   SecureAppInstrumentationConfig,
-} from '@splunk/secureapp-agent';
-export type { SecureAppInstrumentationConfig } from '@splunk/secureapp-agent';
+} from './instrumentation';
+export type { SecureAppInstrumentationConfig } from './instrumentation';
 
 export interface SecureappOptions extends SecureAppInstrumentationConfig {
   instrumentation?: typeof SecureAppInstrumentation;

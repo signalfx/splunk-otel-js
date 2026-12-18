@@ -14,14 +14,12 @@
  * limitations under the License.
  */
 import { logs } from '@opentelemetry/api';
-import {
-  SecureAppInstrumentation,
-  SecureAppInstrumentationConfig,
-} from '@splunk/secureapp-agent';
 import { getConfigBoolean, getConfigNumber } from '../configuration';
-import type { SecureappOptions } from './types';
+import { SecureAppInstrumentation } from './instrumentation';
+import type { SecureAppInstrumentationConfig, SecureappOptions } from './types';
 
-export type { SecureappOptions } from './types';
+export { SecureAppInstrumentation } from './instrumentation';
+export type { SecureAppInstrumentationConfig, SecureappOptions } from './types';
 
 export type SecureappHandle = { stop: () => void };
 
@@ -49,7 +47,6 @@ export function startSecureapp(
   };
 
   const instrumentation = new Instrumentation(config);
-  // SecureApp's instrumentation defaults to the legacy Logs API.
   instrumentation.setLoggerProvider?.(logs.getLoggerProvider());
   return { stop: () => instrumentation.disable() };
 }

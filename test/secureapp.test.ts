@@ -23,11 +23,10 @@ import {
   LoggerProvider,
   SimpleLogRecordProcessor,
 } from '@opentelemetry/sdk-logs';
-import { SecureAppInstrumentation } from '@splunk/secureapp-agent';
 
 import { start, stop } from '../src';
 import * as secureapp from '../src/secureapp';
-import { startSecureapp } from '../src/secureapp';
+import { SecureAppInstrumentation, startSecureapp } from '../src/secureapp';
 import type { SecureAppInstrumentationConfig } from '../src/secureapp/types';
 import * as logging from '../src/logging';
 import * as tracing from '../src/tracing';
