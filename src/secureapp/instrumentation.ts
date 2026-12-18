@@ -111,7 +111,10 @@ class SecureAppInstrumentation extends InstrumentationBase<SecureAppInstrumentat
     ]);
 
     const finalPackages = setResolver(listFromPackageJsons, listFromLocks);
-    const sbom = Array.from(finalPackages, ([, value]) => JSON.parse(value) as SbomMetadata);
+    const sbom = Array.from(
+      finalPackages,
+      ([, value]) => JSON.parse(value) as SbomMetadata
+    );
 
     if (this._config.runtimePackagesOnly) {
       sbom.splice(0, sbom.length, ...sbom.filter((item) => item.loaded));
@@ -124,7 +127,9 @@ class SecureAppInstrumentation extends InstrumentationBase<SecureAppInstrumentat
         0,
         sbom.length,
         ...sbom.filter(
-          (item) => item.location !== distroRoot && !item.location.startsWith(distroDependencies)
+          (item) =>
+            item.location !== distroRoot &&
+            !item.location.startsWith(distroDependencies)
         )
       );
     }

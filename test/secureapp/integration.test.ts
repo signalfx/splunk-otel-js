@@ -17,42 +17,53 @@ describe('Integration Tests', () => {
   });
 
   test('should export expected functions from utils', () => {
-    const utils = require('../../src/secureapp/utils/index') as Record<string, unknown>;
+    const utils = require('../../src/secureapp/utils/index') as Record<
+      string,
+      unknown
+    >;
 
     assert.equal(typeof utils.gzipAndBase64Encode, 'function');
   });
 
   test('should load libraries modules without errors', () => {
-    assert.doesNotThrow(() => require('../../src/secureapp/libraries/parsePackageJsons'));
-    assert.doesNotThrow(() => require('../../src/secureapp/libraries/parseLockFiles'));
+    assert.doesNotThrow(() =>
+      require('../../src/secureapp/libraries/parsePackageJsons')
+    );
+    assert.doesNotThrow(() =>
+      require('../../src/secureapp/libraries/parseLockFiles')
+    );
   });
 
   test('should export expected functions from parsePackageJsons', () => {
-    const { parsePackageJsons } = require('../../src/secureapp/libraries/parsePackageJsons') as {
-      parsePackageJsons: (diag: DiagLogger) => Promise<Map<string, string>>;
-    };
+    const { parsePackageJsons } =
+      require('../../src/secureapp/libraries/parsePackageJsons') as {
+        parsePackageJsons: (diag: DiagLogger) => Promise<Map<string, string>>;
+      };
     assert.equal(typeof parsePackageJsons, 'function');
   });
 
   test('should export expected functions from parseLockFiles', () => {
-    const { parseLockFiles } = require('../../src/secureapp/libraries/parseLockFiles') as {
-      parseLockFiles: () => Promise<Map<string, string>>;
-    };
+    const { parseLockFiles } =
+      require('../../src/secureapp/libraries/parseLockFiles') as {
+        parseLockFiles: () => Promise<Map<string, string>>;
+      };
     assert.equal(typeof parseLockFiles, 'function');
   });
 
   test('should parsePackageJsons return a Map', async () => {
-    const { parsePackageJsons } = require('../../src/secureapp/libraries/parsePackageJsons') as {
-      parsePackageJsons: (diag: DiagLogger) => Promise<Map<string, string>>;
-    };
+    const { parsePackageJsons } =
+      require('../../src/secureapp/libraries/parsePackageJsons') as {
+        parsePackageJsons: (diag: DiagLogger) => Promise<Map<string, string>>;
+      };
     const result = await parsePackageJsons(diag);
     assert.equal(result instanceof Map, true);
   });
 
   test('should parseLockFiles return a Map', async () => {
-    const { parseLockFiles } = require('../../src/secureapp/libraries/parseLockFiles') as {
-      parseLockFiles: () => Promise<Map<string, string>>;
-    };
+    const { parseLockFiles } =
+      require('../../src/secureapp/libraries/parseLockFiles') as {
+        parseLockFiles: () => Promise<Map<string, string>>;
+      };
     const result = await parseLockFiles();
     assert.equal(result instanceof Map, true);
   });

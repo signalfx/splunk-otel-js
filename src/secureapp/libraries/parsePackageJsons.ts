@@ -10,7 +10,9 @@ interface PackageJsonLike {
   license?: string | null;
 }
 
-const parsePackageJsons = async (diag: DiagLogger): Promise<Map<string, string>> => {
+const parsePackageJsons = async (
+  diag: DiagLogger
+): Promise<Map<string, string>> => {
   const uniqueLoadedPaths = new Map<string, 'true'>();
   const uniquePathsToSearch = new Map<string, 'N/A'>();
   const uniqueNotLoadedPaths = new Map<string, 'false'>();
@@ -27,7 +29,10 @@ const parsePackageJsons = async (diag: DiagLogger): Promise<Map<string, string>>
         filePath = path.dirname(filePath);
 
         if (filePath.includes('node_modules')) {
-          uniquePathsToSearch.set(filePath.replace(/(.*?node_modules).*/, '$1'), 'N/A');
+          uniquePathsToSearch.set(
+            filePath.replace(/(.*?node_modules).*/, '$1'),
+            'N/A'
+          );
         }
 
         const packageJsonPath = path.join(filePath, 'package.json');

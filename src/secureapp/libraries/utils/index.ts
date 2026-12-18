@@ -26,12 +26,16 @@ const getDevDependencies = (
     }
 
     return Object.keys(entry.dependencies).map(
-      (dependencyName) => `${dependencyName}@${entry.dependencies?.[dependencyName]}`
+      (dependencyName) =>
+        `${dependencyName}@${entry.dependencies?.[dependencyName]}`
     );
   };
 
   const markDevDependency = (dependencyKey: string): void => {
-    if (!identifiedDevDependencies.has(dependencyKey) && yarnLock[dependencyKey]) {
+    if (
+      !identifiedDevDependencies.has(dependencyKey) &&
+      yarnLock[dependencyKey]
+    ) {
       identifiedDevDependencies.add(dependencyKey);
       extractDependencies(yarnLock[dependencyKey]).forEach(markDevDependency);
     }
@@ -94,7 +98,10 @@ const findPackageJsonFiles = async (
   return result;
 };
 
-const setResolver = (mapA: Map<string, string>, mapB: Map<string, string>): Map<string, string> => {
+const setResolver = (
+  mapA: Map<string, string>,
+  mapB: Map<string, string>
+): Map<string, string> => {
   const mergedMap = new Map<string, string>();
 
   const processMap = (map: Map<string, string>): void => {
@@ -102,7 +109,9 @@ const setResolver = (mapA: Map<string, string>, mapB: Map<string, string>): Map<
       const parsedValue = JSON.parse(value) as SbomMetadata;
 
       if (mergedMap.has(key)) {
-        const existingObject = JSON.parse(mergedMap.get(key) as string) as SbomMetadata;
+        const existingObject = JSON.parse(
+          mergedMap.get(key) as string
+        ) as SbomMetadata;
 
         const mergedObject: SbomMetadata = {
           ...existingObject,

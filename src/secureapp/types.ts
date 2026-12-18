@@ -14,7 +14,10 @@
  * limitations under the License.
  */
 
-import type { SecureAppInstrumentation, SecureAppInstrumentationConfig } from './instrumentation';
+import type {
+  SecureAppInstrumentation,
+  SecureAppInstrumentationConfig,
+} from './instrumentation';
 export type { SecureAppInstrumentationConfig } from './instrumentation';
 
 export interface SecureappOptions extends SecureAppInstrumentationConfig {

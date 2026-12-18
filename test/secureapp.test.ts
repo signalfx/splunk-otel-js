@@ -224,7 +224,8 @@ describe('SecureAppInstrumentation log emission', () => {
       tracing: false,
       secureapp: { instrumentation: CapturingInstrumentation },
       logging: {
-        logRecordProcessorFactory: () => new SimpleLogRecordProcessor({ exporter }),
+        logRecordProcessorFactory: () =>
+          new SimpleLogRecordProcessor({ exporter }),
       },
     });
     assert.ok(captured);
@@ -236,6 +237,9 @@ describe('SecureAppInstrumentation log emission', () => {
 
     const records = exporter.getFinishedLogRecords();
     assert.ok(records.length > 0, 'expected at least one log record');
-    assert.strictEqual(records[0].attributes['event.name'], 'com.cisco.secureapp.report.v1');
+    assert.strictEqual(
+      records[0].attributes['event.name'],
+      'com.cisco.secureapp.report.v1'
+    );
   });
 });

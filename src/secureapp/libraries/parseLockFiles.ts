@@ -94,7 +94,11 @@ const parseLockFiles = async (): Promise<Map<string, string>> => {
 
         const packageEntry = packages[property];
         const packageName = property.replace(replacement, '');
-        const moduleLocation = path.join(realLockDir, 'node_modules', packageName);
+        const moduleLocation = path.join(
+          realLockDir,
+          'node_modules',
+          packageName
+        );
         const identifier = packageName + packageEntry.version + moduleLocation;
 
         finalList.set(

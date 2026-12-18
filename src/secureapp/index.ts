@@ -23,7 +23,9 @@ export type { SecureAppInstrumentationConfig, SecureappOptions } from './types';
 
 export type SecureappHandle = { stop: () => void };
 
-export function startSecureapp(options: SecureappOptions): SecureappHandle | undefined {
+export function startSecureapp(
+  options: SecureappOptions
+): SecureappHandle | undefined {
   const Instrumentation = options.instrumentation || SecureAppInstrumentation;
   if (!Instrumentation) {
     return undefined;
@@ -40,7 +42,8 @@ export function startSecureapp(options: SecureappOptions): SecureappHandle | und
       options.runtimePackagesOnly ??
       getConfigBoolean('SPLUNK_SECUREAPP_RUNTIME_PACKAGES_ONLY', true),
     noSelfReport:
-      options.noSelfReport ?? getConfigBoolean('SPLUNK_SECUREAPP_NO_SELF_REPORT', false),
+      options.noSelfReport ??
+      getConfigBoolean('SPLUNK_SECUREAPP_NO_SELF_REPORT', false),
   };
 
   const instrumentation = new Instrumentation(config);

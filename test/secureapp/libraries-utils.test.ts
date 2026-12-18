@@ -1,7 +1,10 @@
 import * as assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-type SetResolver = (mapA: Map<string, string>, mapB: Map<string, string>) => Map<string, string>;
+type SetResolver = (
+  mapA: Map<string, string>,
+  mapB: Map<string, string>
+) => Map<string, string>;
 
 describe('Libraries Utils', () => {
   test('should load setResolver function', () => {
