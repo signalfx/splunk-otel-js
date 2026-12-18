@@ -23,11 +23,10 @@ import {
   LoggerProvider,
   SimpleLogRecordProcessor,
 } from '@opentelemetry/sdk-logs';
-import { SecureAppInstrumentation } from '@splunk/secureapp-agent';
 
 import { start, stop } from '../src';
 import * as secureapp from '../src/secureapp';
-import { startSecureapp } from '../src/secureapp';
+import { SecureAppInstrumentation, startSecureapp } from '../src/secureapp';
 import type { SecureAppInstrumentationConfig } from '../src/secureapp/types';
 import * as logging from '../src/logging';
 import * as tracing from '../src/tracing';
@@ -225,8 +224,7 @@ describe('SecureAppInstrumentation log emission', () => {
       tracing: false,
       secureapp: { instrumentation: CapturingInstrumentation },
       logging: {
-        logRecordProcessorFactory: () =>
-          new SimpleLogRecordProcessor({ exporter }),
+        logRecordProcessorFactory: () => new SimpleLogRecordProcessor({ exporter }),
       },
     });
     assert.ok(captured);
@@ -238,9 +236,6 @@ describe('SecureAppInstrumentation log emission', () => {
 
     const records = exporter.getFinishedLogRecords();
     assert.ok(records.length > 0, 'expected at least one log record');
-    assert.strictEqual(
-      records[0].attributes['event.name'],
-      'com.cisco.secureapp.report.v1'
-    );
+    assert.strictEqual(records[0].attributes['event.name'], 'com.cisco.secureapp.report.v1');
   });
 });

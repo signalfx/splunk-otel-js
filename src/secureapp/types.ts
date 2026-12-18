@@ -14,11 +14,8 @@
  * limitations under the License.
  */
 
-import type {
-  SecureAppInstrumentation,
-  SecureAppInstrumentationConfig,
-} from '@splunk/secureapp-agent';
-export type { SecureAppInstrumentationConfig } from '@splunk/secureapp-agent';
+import type { SecureAppInstrumentation, SecureAppInstrumentationConfig } from './instrumentation';
+export type { SecureAppInstrumentationConfig } from './instrumentation';
 
 export interface SecureappOptions extends SecureAppInstrumentationConfig {
   instrumentation?: typeof SecureAppInstrumentation;

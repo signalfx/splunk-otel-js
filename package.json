@@ -148,7 +148,7 @@
     "@opentelemetry/semantic-conventions": "1.45.0",
     "@opentelemetry/sql-common": "^0.43.1",
     "@opentelemetry/winston-transport": "0.35.0",
-    "@splunk/secureapp-agent": "^0.5.0",
+    "@yarnpkg/lockfile": "^1.1.0",
     "import-in-the-middle": "^3.7.1",
     "nan": "^2.29.0",
     "node-gyp-build": "^4.8.4",
