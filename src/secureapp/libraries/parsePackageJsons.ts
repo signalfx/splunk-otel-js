@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { DiagLogger } from '@opentelemetry/api';
+import { createScanFileOperations } from './scanFileOperations';
 import { findPackageJsonFiles } from './utils';
 import { STATIC_SBOM_METADATA } from './utils/metadata';
 
@@ -11,83 +12,74 @@ interface PackageJsonLike {
 }
 
 const parsePackageJsons = async (
-  diag: DiagLogger
+  diag: DiagLogger,
+  files = createScanFileOperations()
 ): Promise<Map<string, string>> => {
   const uniqueLoadedPaths = new Map<string, 'true'>();
-  const uniquePathsToSearch = new Map<string, 'N/A'>();
+  const uniquePathsToSearch = new Set<string>();
   const uniqueNotLoadedPaths = new Map<string, 'false'>();
   const finalList = new Map<string, string>();
+  const visited = new Set<string>();
 
-  await Promise.all(
-    Object.values(require.cache).map(async (cachedModule) => {
-      if (!cachedModule?.filename) {
-        return;
+  for (const moduleDirectory of files.moduleDirectories) {
+    let directory = moduleDirectory;
+    while (!visited.has(directory)) {
+      visited.add(directory);
+
+      if (directory.includes('node_modules')) {
+        uniquePathsToSearch.add(directory.replace(/(.*?node_modules).*/, '$1'));
       }
 
-      let filePath = cachedModule.filename;
-      while (filePath !== path.dirname(filePath)) {
-        filePath = path.dirname(filePath);
-
-        if (filePath.includes('node_modules')) {
-          uniquePathsToSearch.set(
-            filePath.replace(/(.*?node_modules).*/, '$1'),
-            'N/A'
-          );
-        }
-
-        const packageJsonPath = path.join(filePath, 'package.json');
-        try {
-          await fs.access(packageJsonPath);
-          uniqueLoadedPaths.set(packageJsonPath, 'true');
-          break;
-        } catch {
-          // not found at this level, continue walking up
-        }
+      const packageJsonPath = path.join(directory, 'package.json');
+      try {
+        await files.run(() => fs.access(packageJsonPath));
+        uniqueLoadedPaths.set(packageJsonPath, 'true');
+        break;
+      } catch {
+        files.signal?.throwIfAborted();
+        directory = path.dirname(directory);
       }
-    })
-  );
+    }
+  }
 
-  await Promise.all(
-    Array.from(uniquePathsToSearch.keys()).map(async (modulesPath) => {
-      const found = await findPackageJsonFiles(modulesPath, diag);
-      for (const packageJsonPath of found) {
-        uniqueNotLoadedPaths.set(packageJsonPath, 'false');
-      }
-    })
-  );
+  for (const modulesPath of uniquePathsToSearch) {
+    const found = await findPackageJsonFiles(modulesPath, diag, files);
+    for (const packageJsonPath of found) {
+      uniqueNotLoadedPaths.set(packageJsonPath, 'false');
+    }
+  }
 
   const masterList = new Map<string, 'true' | 'false'>([
     ...uniqueNotLoadedPaths,
     ...uniqueLoadedPaths,
   ]);
 
-  await Promise.all(
-    Array.from(masterList).map(async ([filePath, loadedFlag]) => {
-      const loaded = loadedFlag === 'true';
+  for (const [filePath, loadedFlag] of masterList) {
+    try {
+      const pkg = await files.run(() => require(filePath) as PackageJsonLike);
+      const realDir = path.dirname(
+        await files.run(() => fs.realpath(filePath))
+      );
 
-      try {
-        const pkg = require(filePath) as PackageJsonLike;
-        const realDir = path.dirname(await fs.realpath(filePath));
-
-        finalList.set(
-          pkg.name + pkg.version + path.dirname(filePath),
-          JSON.stringify(
-            new STATIC_SBOM_METADATA(
-              pkg.name,
-              pkg.version,
-              realDir,
-              null,
-              loaded,
-              null,
-              pkg.license ?? null
-            )
+      finalList.set(
+        pkg.name + pkg.version + path.dirname(filePath),
+        JSON.stringify(
+          new STATIC_SBOM_METADATA(
+            pkg.name,
+            pkg.version,
+            realDir,
+            null,
+            loadedFlag === 'true',
+            null,
+            pkg.license ?? null
           )
-        );
-      } catch {
-        // Ignore unreadable or malformed package manifests.
-      }
-    })
-  );
+        )
+      );
+    } catch {
+      files.signal?.throwIfAborted();
+      // Ignore unreadable or malformed package manifests.
+    }
+  }
 
   return finalList;
 };

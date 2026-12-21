@@ -14,6 +14,7 @@ import {
 import { gzipAndBase64Encode } from './utils';
 import { parseLockFiles } from './libraries/parseLockFiles';
 import { parsePackageJsons } from './libraries/parsePackageJsons';
+import { createScanFileOperations } from './libraries/scanFileOperations';
 import { setResolver } from './libraries/utils';
 import type { SbomMetadata } from './libraries/utils/metadata';
 
@@ -56,8 +57,9 @@ class SecureAppInstrumentation extends InstrumentationBase<SecureAppInstrumentat
   // declare avoids emitting a class field initializer, which would overwrite
   // values set by enable() when the base class constructor calls it before
   // subclass field initializers run.
-  declare private scanTimer: ReturnType<typeof setTimeout> | null;
-  declare private scanInterval: ReturnType<typeof setInterval> | null;
+  declare private scanTimer: ReturnType<typeof setTimeout> | undefined;
+  declare private scanController: AbortController | undefined;
+  declare private scheduledScan: Promise<void> | undefined;
 
   constructor(config: SecureAppInstrumentationConfig = {}) {
     // Routing is currently based on instrumentation_scope.name == "secureapp"
@@ -70,8 +72,6 @@ class SecureAppInstrumentation extends InstrumentationBase<SecureAppInstrumentat
       runtimePackagesOnly: true,
       ...config,
     });
-    this.scanTimer ??= null;
-    this.scanInterval ??= null;
   }
 
   protected init() {
@@ -79,36 +79,51 @@ class SecureAppInstrumentation extends InstrumentationBase<SecureAppInstrumentat
   }
 
   enable(): void {
-    const interval = this._config.dependencyScanInterval!;
-    const delaySeconds = this._config.initialDelaySeconds!;
-
-    this.scanTimer = setTimeout(() => {
-      void this.scan();
-      this.scanInterval = setInterval(() => {
-        void this.scan();
-      }, interval);
-      // Unref so these timers won't keep the process hung
-      this.scanInterval.unref();
-    }, delaySeconds * 1000);
-    this.scanTimer.unref();
+    if (this.scanController) return;
+    this.scanController = new AbortController();
+    this.scheduleScan(
+      this._config.initialDelaySeconds! * 1000,
+      this.scanController.signal
+    );
   }
 
   disable(): void {
-    if (this.scanTimer !== null) {
-      clearTimeout(this.scanTimer);
-      this.scanTimer = null;
+    this.scanController?.abort();
+    this.scanController = undefined;
+    clearTimeout(this.scanTimer);
+    this.scanTimer = undefined;
+  }
+
+  private scheduleScan(delay: number, signal: AbortSignal): void {
+    this.scanTimer = setTimeout(() => {
+      this.scheduledScan = this.runScheduledScan(signal, this.scheduledScan);
+    }, delay).unref();
+  }
+
+  private async runScheduledScan(
+    signal: AbortSignal,
+    previousScan?: Promise<void>
+  ): Promise<void> {
+    // A scan from before disable() may still be waiting on a filesystem operation.
+    await previousScan;
+    if (signal.aborted) return;
+
+    try {
+      await this.scan(signal);
+    } catch (error) {
+      if (!signal.aborted)
+        this._diag.warn('SecureApp dependency scan failed', error);
     }
-    if (this.scanInterval !== null) {
-      clearInterval(this.scanInterval);
-      this.scanInterval = null;
+
+    if (!signal.aborted) {
+      this.scheduleScan(this._config.dependencyScanInterval!, signal);
     }
   }
 
-  private async scan(): Promise<void> {
-    const [listFromPackageJsons, listFromLocks] = await Promise.all([
-      parsePackageJsons(this._diag),
-      parseLockFiles(),
-    ]);
+  private async scan(signal?: AbortSignal): Promise<void> {
+    const files = createScanFileOperations(signal);
+    const listFromPackageJsons = await parsePackageJsons(this._diag, files);
+    const listFromLocks = await parseLockFiles(files);
 
     const finalPackages = setResolver(listFromPackageJsons, listFromLocks);
     const sbom = Array.from(
@@ -121,7 +136,9 @@ class SecureAppInstrumentation extends InstrumentationBase<SecureAppInstrumentat
     }
 
     if (this._config.noSelfReport) {
-      const distroRoot = await realpath(join(__dirname, '..', '..'));
+      const distroRoot = await files.run(() =>
+        realpath(join(__dirname, '..', '..'))
+      );
       const distroDependencies = join(distroRoot, 'node_modules') + sep;
       sbom.splice(
         0,
@@ -151,6 +168,7 @@ class SecureAppInstrumentation extends InstrumentationBase<SecureAppInstrumentat
     this._diag.info(`${sbom.length} packages identified`);
 
     const encodedBody = await gzipAndBase64Encode(JSON.stringify(body));
+    signal?.throwIfAborted();
 
     this.logger.emit({
       severityNumber: SeverityNumber.INFO,

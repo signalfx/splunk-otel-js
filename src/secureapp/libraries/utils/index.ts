@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import * as path from 'node:path';
 import type { DiagLogger } from '@opentelemetry/api';
+import type { ScanFileOperations } from '../scanFileOperations';
 import type { SbomMetadata } from './metadata';
 
 interface PackageEntry {
@@ -67,33 +68,38 @@ const getPkgScope = (
 const findPackageJsonFiles = async (
   startPath: string,
   diag: DiagLogger,
-  result: string[] = []
+  files: ScanFileOperations
 ): Promise<string[]> => {
   let stat: Stats;
   try {
-    stat = await fs.lstat(startPath);
+    stat = await files.run(() => fs.lstat(startPath));
   } catch {
+    files.signal?.throwIfAborted();
     diag.warn('Invalid directory path provided');
-    return result;
+    return [];
   }
 
   if (!stat.isDirectory()) {
     diag.warn('Invalid directory path provided');
-    return result;
+    return [];
   }
 
-  const files = await fs.readdir(startPath);
-  await Promise.all(
-    files.map(async (fileName) => {
-      const filePath = path.join(startPath, fileName);
-      const fileStat = await fs.lstat(filePath);
-      if (fileStat.isDirectory()) {
-        await findPackageJsonFiles(filePath, diag, result);
-      } else if (fileName === 'package.json') {
-        result.push(filePath);
+  const result: string[] = [];
+  const directories = [startPath];
+  while (directories.length > 0) {
+    const directory = directories.pop()!;
+    const entries = await files.run(() =>
+      fs.readdir(directory, { withFileTypes: true })
+    );
+    for (const entry of entries) {
+      const entryPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        directories.push(entryPath);
+      } else if (entry.name === 'package.json') {
+        result.push(entryPath);
       }
-    })
-  );
+    }
+  }
 
   return result;
 };
