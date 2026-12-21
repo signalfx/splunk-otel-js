@@ -61,8 +61,7 @@ export function getEffectiveState(): Partial<EffectiveState> {
   return state;
 }
 
-// Clears all recorded state. Called on stop() so a subsequent start() does not
-// report stale values, and used to isolate tests.
+// Tests run applications with different effective configurations in one process.
 export function resetEffectiveState(): void {
   state = {};
 }

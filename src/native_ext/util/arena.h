@@ -27,6 +27,7 @@ void* SPLK_ASSUME_ALIGNED(16) MemArenaAlloc(MemArena* arena, size_t size);
 void MemArenaReset(MemArena* arena);
 
 void PagedArenaInit(PagedArena* arena, size_t pageSize);
+void PagedArenaDestroy(PagedArena* arena);
 void* SPLK_ASSUME_ALIGNED(16) PagedArenaAlloc(PagedArena* arena, size_t size);
 void PagedArenaReset(PagedArena* arena);
 size_t PagedArenaUsedMemory(const PagedArena* arena);

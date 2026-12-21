@@ -29,6 +29,7 @@ export const cpuProfile: CpuProfile = {
     },
   ],
   startTimeNanos: '1657707471456450000',
+  samplingIntervalMicroseconds: 10_000,
 
   profilerStartDuration: 100,
   profilerStopDuration: 110,

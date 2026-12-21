@@ -43,10 +43,6 @@ export class StringTable {
   }
 }
 
-export interface PProfSerializationOptions {
-  samplingPeriodMillis: number;
-}
-
 class Serializer {
   stringTable = new StringTable();
   locationsMap = new Map();
@@ -139,7 +135,7 @@ class Serializer {
     });
   }
 
-  serializeCpuProfile(profile: CpuProfile, options: PProfSerializationOptions) {
+  serializeCpuProfile(profile: CpuProfile) {
     const { stacktraces } = profile;
 
     const STR = {
@@ -151,7 +147,7 @@ class Serializer {
 
     const eventPeriodLabel = new perftools.profiles.Label({
       key: STR.SOURCE_EVENT_PERIOD,
-      num: options.samplingPeriodMillis,
+      num: Math.trunc(profile.samplingIntervalMicroseconds / 1_000),
     });
 
     const samples = stacktraces.map(
@@ -199,12 +195,9 @@ class Serializer {
   }
 }
 
-export const serialize = (
-  profile: CpuProfile,
-  options: PProfSerializationOptions
-) => {
-  return new Serializer().serializeCpuProfile(profile, options);
-};
+export function serialize(profile: CpuProfile) {
+  return new Serializer().serializeCpuProfile(profile);
+}
 
 export function serializeHeapProfile(profile: HeapProfile) {
   return new Serializer().serializeHeapProfile(profile);

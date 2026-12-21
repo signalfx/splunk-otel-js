@@ -38,13 +38,12 @@ import { loadAndSetExampleConfig } from './utils';
 import { startMetrics } from '../../src/metrics';
 import {
   AggregationTemporality,
+  AggregationType,
   InstrumentType,
   MeterProvider,
   PeriodicExportingMetricReader,
   PushMetricExporter,
 } from '@opentelemetry/sdk-metrics';
-import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
-import { OTLPMetricExporter as GrpcOTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-grpc';
 import { ConsoleMetricExporter } from '../../src';
 
 const INSTRUMENT_TYPES = [
@@ -93,11 +92,11 @@ function assertDeltaTemporality(exporter: PushMetricExporter) {
 }
 
 function assertCumulativeTemporality(exporter: PushMetricExporter) {
-  INSTRUMENT_TYPES.every(
-    (t) =>
-      exporter.selectAggregationTemporality?.(t) ===
+  for (const type of INSTRUMENT_TYPES)
+    assert.equal(
+      exporter.selectAggregationTemporality?.(type),
       AggregationTemporality.CUMULATIVE
-  );
+    );
 }
 
 describe('metrics via config file', () => {
@@ -143,12 +142,17 @@ describe('metrics via config file', () => {
       assert.ok(r1 instanceof PeriodicExportingMetricReader);
       assert.deepStrictEqual(r1['_exportInterval'], 60000);
       assert.deepStrictEqual(r1['_exportTimeout'], 30000);
+      assert.equal(r1['_maxExportBatchSize'], 100);
+      assert.equal(r1.selectCardinalityLimit(InstrumentType.COUNTER), 25);
+      assert.equal(r1.selectCardinalityLimit(InstrumentType.GAUGE), 2000);
+      assert.equal(
+        r1.selectAggregation(InstrumentType.HISTOGRAM).type,
+        AggregationType.EXPONENTIAL_HISTOGRAM
+      );
 
       const exporter = r1['_exporter'];
       const transport =
         exporter['_delegate']['_transport']['_transport']['_parameters'];
-
-      assert.ok(exporter instanceof OTLPMetricExporter);
 
       assertDeltaTemporality(exporter);
 
@@ -168,16 +172,18 @@ describe('metrics via config file', () => {
       assert.ok(r2 instanceof PeriodicExportingMetricReader);
 
       const exporter = r2['_exporter'];
-      assert.ok(exporter instanceof GrpcOTLPMetricExporter);
+
       assertCumulativeTemporality(exporter);
 
-      const transport = exporter['_delegate']['_transport']['_parameters'];
-      assert.deepStrictEqual(transport['address'], 'localhost:4320');
-      assert.deepStrictEqual(transport['compression'], 'gzip');
-
-      const metadata = transport.metadata();
-      assert.deepStrictEqual(metadata.get('api-token'), ['abc']);
-      assert.deepStrictEqual(exporter['_delegate']['_timeout'], 15000);
+      const transport =
+        exporter['_delegate']['_transport']['_transport']['_parameters'];
+      assert.deepStrictEqual(transport.url, 'http://localhost:4320/v1/metrics');
+      assert.deepStrictEqual(transport.compression, 'gzip');
+      assert.deepStrictEqual(transport.timeoutMillis, 15000);
+      assert.deepStrictEqual(await transport.headers(), {
+        'api-token': 'abc',
+        'Content-Type': 'application/json',
+      });
     }
 
     {

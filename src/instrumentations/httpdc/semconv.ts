@@ -13,10 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-export const HTTP_ERROR_NAME = 'http.error_name' as const;
-export const HTTP_ERROR_MESSAGE = 'http.error_message' as const;
-export const HTTP_STATUS_TEXT = 'http.status_text' as const;
-
 export const ATTR_USER_AGENT_SYNTHETIC_TYPE =
   'user_agent.synthetic.type' as const;
 

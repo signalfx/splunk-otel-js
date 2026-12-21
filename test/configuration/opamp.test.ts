@@ -17,10 +17,10 @@ import { strict as assert } from 'assert';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   getConfigBoolean,
-  loadConfiguration,
   resetConfiguration,
   setGlobalConfiguration,
 } from '../../src/configuration';
+import { parseConfigYaml } from './utils';
 import { cleanEnvironment } from '../utils';
 
 describe('SPLUNK_OPAMP_REMOTE_CONFIG resolution', () => {
@@ -61,7 +61,7 @@ describe('SPLUNK_OPAMP_REMOTE_CONFIG resolution', () => {
 
   describe('from declarative config', () => {
     function setConfig(yaml: string) {
-      setGlobalConfiguration(loadConfiguration(yaml));
+      setGlobalConfiguration(parseConfigYaml('file_format: "1.2"\n' + yaml));
     }
 
     it('resolves true from opamp.features.remote_config', () => {

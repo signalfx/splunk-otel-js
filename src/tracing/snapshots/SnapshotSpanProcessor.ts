@@ -86,12 +86,8 @@ export class SnapshotSpanProcessor implements SpanProcessor {
     this.snapshotSpans.delete(spanId);
   }
 
-  // Drops the in-flight span->trace mappings. Called when snapshot profiling is
-  // turned off so spans that started while active do not later (on onEnd) fire
-  // an unbalanced traceSnapshotEnd against a profiler that has been reset.
-  // Returns the distinct trace IDs that were in flight so the caller can remove
-  // their native trace-id filters (otherwise those entries leak, since the
-  // matching traceSnapshotEnd -> removeTraceIdFilter will never run).
+  // Forget in-flight spans so their later onEnd calls are ignored.
+  // Returns the distinct trace IDs those spans belonged to.
   clearActiveSnapshots(): string[] {
     const traceIds = new Set(this.snapshotSpans.values());
     this.snapshotSpans.clear();

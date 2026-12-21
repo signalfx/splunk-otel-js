@@ -13,222 +13,147 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
-import { SemanticAttributes } from '@opentelemetry/semantic-conventions';
-import { strict as assert } from 'assert';
-import { describe, it, mock } from 'node:test';
-import * as Utils from '../../../../src/instrumentations/external/elasticsearch/utils';
-import { calledWithExactly } from '../../../utils';
+import { strict as assert } from 'node:assert';
+import { it } from 'node:test';
+import {
+  configuredServers,
+  endpointName,
+  getOperationAttributes,
+  getResponseAttributes,
+  normalizeArguments,
+} from '../../../../src/instrumentations/external/elasticsearch/utils';
+import type { ApiResponse } from '@elastic/elasticsearch/lib/Transport';
 
-describe('elasticsearch utils', () => {
-  const spanMock = {
-    recordException: (_err) => {},
-    setStatus: (_obj) => {},
-    end: () => {},
-    setAttributes: (_obj) => {},
-  };
-
-  describe('defaultDbStatementSerializer', () => {
-    it('should serialize', () => {
-      const result = Utils.defaultDbStatementSerializer(
-        'operationName',
-        { index: 'test' },
-        {}
-      );
-      assert.deepStrictEqual(
-        result,
-        '{"params":{"index":"test"},"options":{}}'
-      );
-    });
+it('uses REST endpoint identifiers and comma-separated index names', () => {
+  assert.equal(endpointName('client', 'searchTemplate'), 'search_template');
+  assert.equal(
+    endpointName('asyncSearch', 'getStatus'),
+    'async_search.get_status'
+  );
+  assert.deepEqual(getOperationAttributes('search', { index: ['a', 'b'] }), {
+    'db.operation.name': 'search',
+    'db.collection.name': 'a,b',
   });
-
-  describe('onError', () => {
-    it('should record error', () => {
-      const recordExceptionStub = mock.method(spanMock, 'recordException');
-      const setStatusStub = mock.method(spanMock, 'setStatus');
-      const endStub = mock.method(spanMock, 'end');
-
-      const error = new Error('test error');
-
-      Utils.onError(spanMock, error);
-
-      assert(recordExceptionStub.mock.callCount() === 1);
-      calledWithExactly(recordExceptionStub, error);
-
-      assert(setStatusStub.mock.callCount() === 1);
-      calledWithExactly(setStatusStub, {
-        code: SpanStatusCode.ERROR,
-        message: error.message,
-      });
-
-      assert(endStub.mock.callCount() === 1);
-
-      recordExceptionStub.mock.resetCalls();
-      setStatusStub.mock.resetCalls();
-      endStub.mock.resetCalls();
+  for (const index of [undefined, [], {}, () => {}])
+    assert.deepEqual(getOperationAttributes('search', { index }), {
+      'db.operation.name': 'search',
     });
+});
+
+it('counts bulk actions, without counting document lines as operations', () => {
+  const bulk = (body: unknown[]) => getOperationAttributes('bulk', { body });
+  assert.deepEqual(
+    bulk([{ delete: { _index: 'a' } }, { delete: { _index: 'a' } }]),
+    {
+      'db.operation.name': 'bulk delete',
+      'db.collection.name': 'a',
+      'db.operation.batch.size': 2,
+    }
+  );
+  assert.deepEqual(
+    bulk([
+      { index: { _index: 'a' } },
+      { delete: 'document field' },
+      { delete: { _index: 'b' } },
+    ]),
+    {
+      'db.operation.name': 'bulk',
+      'db.operation.batch.size': 2,
+    }
+  );
+  assert.deepEqual(bulk([{ delete: { _index: 'a' } }]), {
+    'db.operation.name': 'delete',
+    'db.collection.name': 'a',
   });
-
-  describe('onResponse', () => {
-    it('should record response without responseHook', () => {
-      const setAttributesStub = mock.method(spanMock, 'setAttributes');
-      const setStatusStub = mock.method(spanMock, 'setStatus');
-      const endStub = mock.method(spanMock, 'end');
-
-      Utils.onResponse(spanMock, {
-        meta: { connection: { url: 'http://localhost' } },
-      });
-
-      assert.equal(setAttributesStub.mock.callCount(), 1);
-      assert.equal(setStatusStub.mock.callCount(), 1);
-      assert.equal(endStub.mock.callCount(), 1);
-      calledWithExactly(setStatusStub, { code: SpanStatusCode.OK });
-
-      setAttributesStub.mock.resetCalls();
-      setStatusStub.mock.resetCalls();
-      endStub.mock.resetCalls();
-    });
-
-    it('should record response with responseHook', () => {
-      const setAttributesStub = mock.method(spanMock, 'setAttributes');
-      const setStatusStub = mock.method(spanMock, 'setStatus');
-      const endStub = mock.method(spanMock, 'end');
-
-      const responseHook = mock.fn();
-
-      Utils.onResponse(
-        spanMock,
-        { meta: { connection: { url: 'http://localhost' } } },
-        responseHook
-      );
-
-      assert.equal(setAttributesStub.mock.callCount(), 1);
-      assert.equal(setStatusStub.mock.callCount(), 1);
-      assert.equal(endStub.mock.callCount(), 1);
-      calledWithExactly(setStatusStub, { code: SpanStatusCode.OK });
-
-      assert.equal(responseHook.mock.callCount(), 1);
-
-      setAttributesStub.mock.resetCalls();
-      setStatusStub.mock.resetCalls();
-      endStub.mock.resetCalls();
-    });
+  assert.deepEqual(bulk([]), {
+    'db.operation.name': 'bulk',
+    'db.operation.batch.size': 0,
   });
+});
 
-  describe('getNetAttributes', () => {
-    const url = 'http://localhost:9200';
-    const attributes = Utils.getNetAttributes(url);
-
-    it('should get hostname from url', () => {
-      assert.strictEqual(
-        attributes[SemanticAttributes.NET_PEER_NAME],
-        'localhost'
-      );
+it('recognizes pre-serialized bulk and multi-search requests', () => {
+  const ndjson =
+    '{"delete":{"_index":"a"}}\n{"index":{"_index":"a"}}\n{"field":"document"}\n';
+  for (const body of [ndjson, Buffer.from(ndjson)]) {
+    assert.deepEqual(getOperationAttributes('bulk', { body }), {
+      'db.operation.name': 'bulk',
+      'db.operation.batch.size': 2,
+      'db.collection.name': 'a',
     });
-
-    it('should get hostname from url', () => {
-      assert.strictEqual(attributes[SemanticAttributes.NET_PEER_PORT], '9200');
-    });
-
-    it('should set net.transport', () => {
-      assert.strictEqual(
-        attributes[SemanticAttributes.NET_TRANSPORT],
-        'IP.TCP'
-      );
-    });
+  }
+  assert.deepEqual(
+    getOperationAttributes('msearch', {
+      body: [{ index: 'a' }, {}, { index: 'b' }, {}],
+    }),
+    {
+      'db.operation.name': 'bulk search',
+      'db.operation.batch.size': 2,
+    }
+  );
+  assert.deepEqual(getOperationAttributes('bulk', { body: 'invalid' }), {
+    'db.operation.name': 'bulk',
   });
+});
 
-  describe('getPort', () => {
-    it('should get port', () => {
-      const result = Utils.getPort('3030', 'http:');
-      assert.strictEqual(result, '3030');
-    });
-
-    it('should get port from http protocol', () => {
-      const result = Utils.getPort('', 'http:');
-      assert.strictEqual(result, '80');
-    });
-
-    it('should get port from https protocol', () => {
-      const result = Utils.getPort('', 'https:');
-      assert.strictEqual(result, '443');
-    });
+it('uses configured addresses independently of the selected connection', () => {
+  const servers = (...urls: string[]) =>
+    configuredServers(urls.map((url) => new URL(url)));
+  assert.deepEqual(servers('https://localhost'), {
+    'server.address': 'localhost',
   });
-
-  describe('normalizeArguments', () => {
-    it('should normalize with callback only', () => {
-      const callbackFunction = () => {};
-      const [params, options, callback] =
-        Utils.normalizeArguments(callbackFunction);
-
-      assert.deepStrictEqual(params, {});
-      assert.deepStrictEqual(options, {});
-      assert.strictEqual(callback, callbackFunction);
-    });
-
-    it('should normalize with params only', () => {
-      const [params, options, callback] = Utils.normalizeArguments({
-        index: 'test',
-      });
-
-      assert.deepStrictEqual(params, { index: 'test' });
-      assert.strictEqual(options, undefined);
-      assert.strictEqual(callback, undefined);
-    });
+  assert.deepEqual(servers('http://[::1]:9200'), {
+    'server.address': '::1',
+    'server.port': 9200,
   });
-
-  describe('getIndexName', () => {
-    it('should accept index string', () => {
-      const index = Utils.getIndexName({ index: 'test' });
-      assert.strictEqual(index, 'test');
-    });
-
-    it('should accept index array', () => {
-      const indexes = Utils.getIndexName({ index: ['index1', 'index2'] });
-
-      assert.strictEqual(indexes, 'index1,index2');
-    });
-
-    it('should accept no index', () => {
-      const undefinedParams = Utils.getIndexName(undefined);
-      const emptyObject = Utils.getIndexName({});
-
-      assert.strictEqual(undefinedParams, undefined);
-      assert.strictEqual(emptyObject, undefined);
-    });
-
-    it('should ignore unassert.strictEqualed index', () => {
-      const functionIndex = Utils.getIndexName({ index: () => {} });
-      const objectIndex = Utils.getIndexName({ index: {} });
-
-      assert.strictEqual(functionIndex, undefined);
-      assert.strictEqual(objectIndex, undefined);
-    });
+  assert.deepEqual(servers('https://b', 'https://a:9201'), {
+    'server.address': 'a:9201,b:443',
   });
+  assert.deepEqual(servers(), {});
+});
 
-  describe('startSpan', () => {
-    const tracerMock = {
-      startSpan: (_name, _options?, _context?): any => {},
-      startActiveSpan: () => {},
-    };
-    it('should start span with client kind', () => {
-      const startSpanStub = mock.method(tracerMock, 'startSpan');
+it('reconstructs the request URL and scrubs credentials, signatures and query text', () => {
+  const response = {
+    statusCode: 404,
+    headers: {},
+    meta: {
+      connection: { url: new URL('https://user:pass@localhost/prefix/') },
+      request: {
+        params: {
+          method: 'GET',
+          path: '/idx/_doc/123',
+          querystring: 'pretty=true&sig=secret&q=sensitive',
+        },
+      },
+    },
+  } as ApiResponse;
+  assert.deepEqual(
+    getResponseAttributes(response, { index: 'idx', id: '123', pretty: true }),
+    {
+      'db.response.status_code': '404',
+      'error.type': '404',
+      'http.request.method': 'GET',
+      'url.full':
+        'https://REDACTED:REDACTED@localhost/prefix/idx/_doc/123?pretty=true&sig=REDACTED&q=REDACTED',
+      'db.operation.parameter.index': 'idx',
+      'db.operation.parameter.id': '123',
+      'network.peer.address': 'localhost',
+      'network.peer.port': 443,
+    }
+  );
+  assert.deepEqual(getResponseAttributes(undefined, {}), {});
+});
 
-      Utils.startSpan({
-        tracer: tracerMock,
-        attributes: { testAttribute: 'testValue' },
-      });
-
-      assert.equal(startSpanStub.mock.callCount(), 1);
-      const [operation, options] = startSpanStub.mock.calls[0].arguments;
-
-      assert.strictEqual(operation, 'elasticsearch.request');
-      assert.strictEqual(options.kind, SpanKind.CLIENT);
-      assert.strictEqual(
-        options.attributes[SemanticAttributes.DB_SYSTEM],
-        'elasticsearch'
-      );
-      assert.strictEqual(options.attributes.testAttribute, 'testValue');
-    });
-  });
+it('preserves callback and promise argument overloads', () => {
+  const cb = () => {};
+  assert.deepEqual(normalizeArguments(cb, undefined, undefined), [{}, {}, cb]);
+  assert.deepEqual(normalizeArguments({ index: 'a' }, cb, undefined), [
+    { index: 'a' },
+    {},
+    cb,
+  ]);
+  assert.deepEqual(normalizeArguments({ index: 'a' }, undefined, undefined), [
+    { index: 'a' },
+    undefined,
+    undefined,
+  ]);
 });

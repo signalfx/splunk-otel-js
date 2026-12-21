@@ -19,8 +19,10 @@ import {
   InstrumentType,
   MetricReader,
 } from '@opentelemetry/sdk-metrics';
+import { callWithTimeout, TimeoutError } from '@opentelemetry/core';
 import * as assert from 'assert';
 import * as childProcess from 'child_process';
+import { EventEmitter, once } from 'node:events';
 import * as util from 'util';
 import { Writable } from 'stream';
 import {
@@ -31,11 +33,11 @@ import {
 } from '@opentelemetry/api';
 import { TracerProvider as SdkTracerProvider } from '@opentelemetry/sdk-trace';
 import { OTLPTraceExporter as OTLPHttpTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
-import { OTLPTraceExporter as OTLPGrpcTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
 // eslint bugs and reports these as extraneous even though instanceof is used
 // eslint-disable-next-line n/no-extraneous-import
 import { OTLPMetricExporterBase } from '@opentelemetry/exporter-metrics-otlp-http';
-import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
+import { OTLPExporterBase } from '@opentelemetry/otlp-exporter-base';
+import type { ProfilingExporter } from '../src/profiling/types';
 import { clearResource, getDetectedResource } from '../src/resource';
 
 const isConfigVarEntry = (key: string) => {
@@ -62,14 +64,36 @@ export const cleanEnvironment = () => {
     });
 };
 
-export const spinMs = (ms: number) => {
-  const start = Date.now();
-  while (Date.now() - start < ms) {}
-};
-
 export const sleep = (ms: number) => {
   return new Promise((r) => setTimeout(r, ms));
 };
+
+export class TestProfilingExporter implements ProfilingExporter {
+  private readonly events = new EventEmitter();
+  private readonly firstExport = {
+    cpu: once(this.events, 'cpu'),
+    heap: once(this.events, 'heap'),
+  };
+
+  async send() {
+    this.events.emit('cpu');
+  }
+
+  async sendHeapProfile() {
+    this.events.emit('heap');
+  }
+
+  async waitForExport(kind: 'cpu' | 'heap') {
+    try {
+      await callWithTimeout(this.firstExport[kind], 5_000);
+    } catch (error) {
+      if (error instanceof TimeoutError) {
+        assert.fail(`Timed out waiting for ${kind} profile export`);
+      }
+      throw error;
+    }
+  }
+}
 
 export class TestMetricReader extends MetricReader {
   constructor(public temporality: AggregationTemporality) {
@@ -152,19 +176,7 @@ export function calledOnceWithMatch(mocked: any, match: object) {
 }
 
 export function exporterUrl(exporter: any) {
-  if (exporter instanceof OTLPGrpcTraceExporter) {
-    const transport = exporter['_transport'];
-    return transport['_parameters'].address;
-  }
-
-  if (exporter instanceof OTLPHttpTraceExporter) {
-    return exporter['_delegate']['_transport']['_transport']['_parameters'].url;
-  }
-
-  if (
-    exporter instanceof OTLPMetricExporterBase ||
-    exporter instanceof OTLPLogExporter
-  ) {
+  if (exporter instanceof OTLPExporterBase) {
     const transport = exporter['_delegate']['_transport']['_transport'];
     if (transport['_parameters']) {
       return transport['_parameters'].url;
@@ -181,10 +193,6 @@ export function exporterHeaders(exporter: any) {
     return exporter['_delegate']['_transport']['_transport'][
       '_parameters'
     ].headers();
-  }
-
-  if (exporter instanceof OTLPGrpcTraceExporter) {
-    return exporter['_transport']['_parameters'].metadata().toJSON();
   }
 
   if (exporter instanceof OTLPMetricExporterBase) {

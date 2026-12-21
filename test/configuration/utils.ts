@@ -13,24 +13,33 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import {
-  loadConfiguration,
-  setGlobalConfiguration,
-} from '../../src/configuration';
-import * as path from 'node:path';
-import { readFileSync } from 'node:fs';
+import { loadConfigurationFile } from '../../src/configuration/file';
+import { setGlobalConfiguration } from '../../src/configuration';
+import { join } from 'node:path';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
-export function readFileUtf8(path: string): string {
-  return readFileSync(path, { encoding: 'utf-8' });
+export function withConfigFile<T>(source: string, run: (path: string) => T): T {
+  const dir = mkdtempSync(join(tmpdir(), 'splunk-config-'));
+  try {
+    const path = join(dir, 'config.yaml');
+    writeFileSync(path, source);
+    return run(path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function parseConfigYaml(source: string) {
+  return withConfigFile(source, loadConfigurationFile);
 }
 
 export function exampleConfigPath(): string {
-  return path.join(__dirname, 'example-config.yaml');
+  return join(__dirname, 'example-config.yaml');
 }
 
 export function loadAndSetConfig(path: string) {
-  const content = readFileUtf8(path);
-  setGlobalConfiguration(loadConfiguration(content));
+  setGlobalConfiguration(loadConfigurationFile(path));
 }
 
 export function loadAndSetExampleConfig() {

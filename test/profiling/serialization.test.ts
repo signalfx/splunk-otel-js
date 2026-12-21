@@ -49,13 +49,25 @@ describe('profiling:serialization', () => {
   });
 
   describe('serialization', () => {
-    it('creates a valid proto object', () => {
+    it('serializes every stack in a CPU profile without span labels', () => {
       const profile = require('./profile.json');
-      const serializedProfile = serialize(profile, {
-        samplingPeriodMillis: 1_000,
-      });
+      const serializedProfile = serialize(profile);
       assert(serializedProfile instanceof proto.Profile);
       assert.equal(proto.Profile.verify(serializedProfile), null);
+      assert.equal(serializedProfile.sample.length, profile.stacktraces.length);
+      for (const [i, sample] of serializedProfile.sample.entries()) {
+        assert.equal(
+          sample.locationId?.length,
+          profile.stacktraces[i].stacktrace.length
+        );
+        assert.deepEqual(
+          sample.label?.map(
+            ({ key }) => serializedProfile.stringTable[Number(key)]
+          ),
+          ['source.event.time', 'source.event.period']
+        );
+        assert.equal(Number(sample.label?.[1].num), 1);
+      }
 
       assert.deepEqual(
         serializedProfile.toJSON(),
@@ -64,9 +76,7 @@ describe('profiling:serialization', () => {
     });
 
     it('correctly serializes a dummy profile', () => {
-      const serializedProfile = serialize(cpuProfile, {
-        samplingPeriodMillis: 1_000,
-      });
+      const serializedProfile = serialize(cpuProfile);
 
       assert.deepEqual(serializedProfile.toJSON(), {
         sample: [
@@ -74,7 +84,7 @@ describe('profiling:serialization', () => {
             locationId: ['1', '2'],
             label: [
               { key: '1', num: '1657707471544' },
-              { key: '4', num: '1000' },
+              { key: '4', num: '10' },
               { key: '2', str: '5' },
               { key: '3', str: '6' },
             ],

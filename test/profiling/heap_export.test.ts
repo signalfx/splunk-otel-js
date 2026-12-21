@@ -14,28 +14,17 @@
  * limitations under the License.
  */
 
-import { strict as assert } from 'assert';
 import { start, stop } from '../../src';
 import { test } from 'node:test';
-import { _setDefaultOptions } from '../../src/profiling';
-import {
-  CpuProfile,
-  HeapProfile,
-  ProfilingExporter,
-} from '../../src/profiling/types';
-import { sleep } from '../utils';
+import { TestProfilingExporter } from '../utils';
 
-test('profiler exports heap profiles', async () => {
-  let sendCallCount = 0;
-  const exporter: ProfilingExporter = {
-    async send(_cpuProfile: CpuProfile) {},
-    async sendHeapProfile(_profile: HeapProfile) {
-      sendCallCount += 1;
-    },
-  };
+test('profiler exports heap profiles', async (t) => {
+  const exporter = new TestProfilingExporter();
+  t.after(stop);
 
-  // enabling tracing is required for span information to be caught
   start({
+    metrics: false,
+    tracing: false,
     profiling: {
       serviceName: 'my-service',
       collectionDuration: 100,
@@ -44,8 +33,5 @@ test('profiler exports heap profiles', async () => {
     },
   });
 
-  // let runtime empty the task-queue and enable profiling
-  await sleep(500);
-  await stop();
-  assert(sendCallCount > 0, 'no profiles were sent');
+  await exporter.waitForExport('heap');
 });

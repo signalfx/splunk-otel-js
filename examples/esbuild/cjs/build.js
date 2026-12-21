@@ -8,7 +8,7 @@ build({
   entryPoints: ['src/index.js'],
   bundle: true,
   platform: 'node',
-  target: 'node18',
+  target: 'node22.15',
   outfile: 'dist_bundle/bundle.js',
   plugins: [
     splunkOtelEsbuild({

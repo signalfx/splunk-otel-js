@@ -20,19 +20,17 @@ import {
   MetricData,
 } from '@opentelemetry/sdk-metrics';
 import { strict as assert } from 'assert';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import { start, stop } from '../src';
-import { TestMetricReader } from './utils';
+import { TestMetricReader, TestProfilingExporter } from './utils';
 import { ValueType } from '@opentelemetry/api';
 
-test('debug metrics', async () => {
+test('debug metrics', async (t) => {
   const reader: TestMetricReader = new TestMetricReader(
     AggregationTemporality.CUMULATIVE
   );
-
-  after(async () => {
-    await stop();
-  });
+  const exporter = new TestProfilingExporter();
+  t.after(stop);
 
   start({
     serviceName: 'debugmetrics',
@@ -41,14 +39,7 @@ test('debug metrics', async () => {
       collectionDuration: 100,
       callstackInterval: 10,
       memoryProfilingEnabled: true,
-      exporterFactory: () => {
-        return [
-          {
-            send: async () => {},
-            sendHeapProfile: async () => {},
-          },
-        ];
-      },
+      exporterFactory: () => [exporter],
     },
     metrics: {
       debugMetricsEnabled: true,
@@ -58,7 +49,10 @@ test('debug metrics', async () => {
     },
   });
 
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await Promise.all([
+    exporter.waitForExport('cpu'),
+    exporter.waitForExport('heap'),
+  ]);
 
   const metricData = await reader.collect();
   const scopeMetrics = metricData.resourceMetrics.scopeMetrics.find(

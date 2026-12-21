@@ -1,4 +1,3 @@
-#include <algorithm>
 #include "ext.h"
 SPLK_BEGIN_IGNORE_CAST_FUNCTION_TYPE_WARNING
 #include <nan.h>
@@ -18,9 +17,10 @@ struct Counters {
     if (count == 0) {
       min = value;
       max = value;
-    } else {
-      min = (std::min)(value, min);
-      max = (std::max)(value, max);
+    } else if (value < min) {
+      min = value;
+    } else if (value > max) {
+      max = value;
     }
     sum += value;
     count++;

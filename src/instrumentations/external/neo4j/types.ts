@@ -23,6 +23,8 @@ export type Neo4jResponseCustomAttributesFunction = (
 ) => void;
 
 export interface Neo4jInstrumentationConfig extends InstrumentationConfig {
+  /** Capture all Cypher text (true), none (false), or safe parameterized templates (default). */
+  captureQueryText?: boolean;
   /** hook for adding custom attributes using the response payload */
   responseHook?: Neo4jResponseCustomAttributesFunction;
   /** Set to true if you only want to trace operation which has parent spans */

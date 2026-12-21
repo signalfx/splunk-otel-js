@@ -27,7 +27,7 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "src/**/*.js"],
+  "include": ["src/**/*.ts", "src/**/*.js", "src/**/*.mjs"],
   "exclude": ["node_modules"],
   "references": []
 }

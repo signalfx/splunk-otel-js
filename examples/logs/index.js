@@ -1,15 +1,19 @@
-const { diag, DiagConsoleLogger } = require('@opentelemetry/api');
-const { NodeTracerProvider } = require('@opentelemetry/node');
-const { registerInstrumentations } = require('@opentelemetry/instrumentation');
-const { HttpInstrumentation } = require('@opentelemetry/instrumentation-http');
-const { getEnv } = require('@opentelemetry/core');
+const { start, stop } = require('@splunk/otel');
+const { logs, SeverityNumber } = require('@opentelemetry/api');
 
-// TODO: this is quite inconvenient
-diag.setLogger(new DiagConsoleLogger(), getEnv().OTEL_LOG_LEVEL);
+async function main() {
+  start({ serviceName: 'logs-example', tracing: false, logging: true });
+  try {
+    logs.getLogger('example').emit({
+      severityNumber: SeverityNumber.INFO,
+      body: 'Hello from the OpenTelemetry Logs API',
+    });
+  } finally {
+    await stop();
+  }
+}
 
-const provider = new NodeTracerProvider();
-provider.register();
-
-registerInstrumentations({
-  instrumentations: [new HttpInstrumentation()],
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
 });

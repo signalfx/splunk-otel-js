@@ -22,8 +22,11 @@ import {
   HeapProfileNode,
   ProfilingExtension,
 } from '../../src/profiling/types';
-import * as utils from '../utils';
-import { RandomIdGenerator } from '@opentelemetry/sdk-trace';
+import {
+  calibrateIntegerWork,
+  runForCpuTime,
+  spinForSampling,
+} from './integer_workload';
 
 const extension: ProfilingExtension =
   require('../../src/native_ext').profiling!;
@@ -132,69 +135,76 @@ describe('profiling native extension', () => {
     assert.strictEqual(handle2, handle);
   });
 
-  it('is possible to add trace id filters', () => {
+  it('keeps the interval that produced each profile when a running handle is reconfigured', (t) => {
+    const name = 'active-interval-test';
+    const handle = extension.start({
+      name,
+      samplingIntervalMicroseconds: 1_000,
+    });
+    t.after(() => {
+      extension.stop(handle);
+    });
+    extension.getOrCreateCpuProfiler({
+      name,
+      samplingIntervalMicroseconds: 10_000,
+    });
+    assert.equal(extension.getSamplingIntervalMicroseconds(handle), 1_000);
+    const fast = extension.collect(handle)!;
+    assert.equal(fast.samplingIntervalMicroseconds, 1_000);
+    assert.equal(extension.getSamplingIntervalMicroseconds(handle), 10_000);
+
+    extension.getOrCreateCpuProfiler({
+      name,
+      samplingIntervalMicroseconds: 2_000,
+    });
+    assert.equal(extension.getSamplingIntervalMicroseconds(handle), 10_000);
+    const slow = extension.stop(handle)!;
+    assert.equal(slow.samplingIntervalMicroseconds, 10_000);
+
+    assert.ok(extension.startCpuProfiler(handle));
+    assert.equal(extension.stop(handle)!.samplingIntervalMicroseconds, 2_000);
+  });
+
+  it('filters span activations by the full binary trace ID', () => {
     const handle = extension.getOrCreateCpuProfiler({
       name: 'filter-test',
       samplingIntervalMicroseconds: 1000,
       onlyFilteredStacktraces: true,
     });
 
-    const idGenerator = new RandomIdGenerator();
-    const traceIdMatchingFilter = idGenerator.generateTraceId();
-    const traceIdNotMatchingFilter = idGenerator.generateTraceId();
+    const prefix = 'ab'.repeat(15);
+    const included = prefix + 'ff';
+    const excluded = prefix + 'fe';
+    const malformed = prefix + 'fg';
+    const includedSpan = '11'.repeat(8);
+    const excludedSpan = '22'.repeat(8);
 
-    extension.addTraceIdFilter(handle, traceIdMatchingFilter);
+    function activate(traceId: string, spanId: string) {
+      const ctx = ROOT_CONTEXT.setValue(Symbol(), spanId);
+      extension.enterContext(ctx, traceId, spanId);
+      spinForSampling(100);
+      extension.exitContext(ctx);
+    }
 
+    extension.addTraceIdFilter(handle, included.toUpperCase());
+    extension.removeTraceIdFilter(handle, malformed);
     assert.ok(extension.startCpuProfiler(handle));
-
-    const ctx1 = ROOT_CONTEXT.setValue(Symbol(), 1);
-    const ctx2 = ROOT_CONTEXT.setValue(Symbol(), 2);
-
-    extension.enterContext(
-      ctx1,
-      traceIdMatchingFilter,
-      idGenerator.generateSpanId()
-    );
-    utils.spinMs(100);
-    extension.exitContext(ctx1);
-
-    extension.enterContext(
-      ctx2,
-      traceIdNotMatchingFilter,
-      idGenerator.generateSpanId()
-    );
-    utils.spinMs(100);
-    extension.exitContext(ctx2);
+    activate(included, includedSpan);
+    activate(excluded, excludedSpan);
+    activate(malformed, excludedSpan);
+    extension.removeTraceIdFilter(handle, included);
+    activate(included, excludedSpan);
 
     const profile1 = extension.stop(handle)!;
     assert.ok(profile1.stacktraces.length > 0);
 
-    const matchingTraceIdBuffer = Buffer.from(traceIdMatchingFilter, 'hex');
-    assert.ok(
-      profile1.stacktraces.every((st) =>
-        st.traceId.equals(matchingTraceIdBuffer)
-      )
-    );
-
-    extension.removeTraceIdFilter(handle, traceIdMatchingFilter);
+    for (const sample of profile1.stacktraces) {
+      assert.equal(sample.traceId?.toString('hex'), included);
+      assert.equal(sample.spanId?.toString('hex'), includedSpan);
+    }
 
     assert.ok(extension.startCpuProfiler(handle));
-
-    extension.enterContext(
-      ctx1,
-      traceIdMatchingFilter,
-      idGenerator.generateSpanId()
-    );
-    utils.spinMs(100);
-    extension.exitContext(ctx1);
-
-    extension.enterContext(
-      ctx2,
-      traceIdNotMatchingFilter,
-      idGenerator.generateSpanId()
-    );
-    utils.spinMs(100);
-    extension.exitContext(ctx2);
+    activate(included, includedSpan);
 
     const profile2 = extension.stop(handle)!;
     assert.strictEqual(profile2.stacktraces.length, 0);
@@ -211,7 +221,7 @@ describe('profiling native extension', () => {
       recordDebugInfo: false,
     });
 
-    utils.spinMs(200);
+    spinForSampling(200);
 
     const result = extension.collect(handle);
 
@@ -264,6 +274,55 @@ describe('profiling native extension', () => {
     }
 
     extension.stop(handle);
+  });
+
+  it('reuses deep stacks within each compatibility profile', (t) => {
+    const busyWork = calibrateIntegerWork(45);
+    function deepCaller(depth: number): number {
+      return depth === 0 ? busyWork() : 1 + deepCaller(depth - 1);
+    }
+
+    const handle = extension.start({
+      name: 'deep-stack-reuse',
+      samplingIntervalMicroseconds: 1_000,
+    });
+    t.after(() => {
+      extension.stop(handle);
+    });
+
+    function collectDeepStacks(window: number) {
+      const deadline = performance.now() + 3_000;
+      let mostDeepSamples = 0;
+      do {
+        runForCpuTime(150, () => deepCaller(150));
+        const profile = extension.collect(handle);
+        assert.ok(profile);
+        const samples = profile.stacktraces.filter(
+          ({ stacktrace }) =>
+            stacktrace.length > 128 &&
+            stacktrace.some((frame) => frame[1] === deepCaller.name)
+        );
+        const timestamps = new Set(samples.map((s) => s.timestamp));
+        if (timestamps.size >= 2) {
+          const stacks = new Set(samples.map((s) => s.stacktrace));
+          assert.ok(
+            stacks.size < timestamps.size,
+            'Expected samples with different timestamps to share a stack'
+          );
+          return stacks;
+        }
+        mostDeepSamples = Math.max(mostDeepSamples, timestamps.size);
+      } while (performance.now() < deadline);
+      assert.fail(
+        `Expected two distinct timestamps for stacks over 128 frames in profile ${window}, got at most ${mostDeepSamples} in one collection`
+      );
+    }
+
+    const first = collectDeepStacks(1);
+    const second = collectDeepStacks(2);
+    for (const stack of second) {
+      assert.ok(!first.has(stack), 'Expected a separate cache per profile');
+    }
   });
 
   it('is possible to collect a heap profile', () => {

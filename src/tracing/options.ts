@@ -15,13 +15,17 @@
  */
 import * as util from 'util';
 import {
+  AlwaysOffSampler,
   AlwaysOnSampler,
   ConsoleSpanExporter,
-  SimpleSpanProcessor,
+  ParentBasedSampler,
+  RandomIdGenerator,
+  type Sampler,
   SpanExporter,
   SpanProcessor,
+  TraceIdRatioBasedSampler,
+  type TracerProviderOptions,
 } from '@opentelemetry/sdk-trace';
-import { buildSamplerFromEnv } from './sdkTraceCompatibility';
 import { createRuleBasedSampler } from './RuleBasedSampler';
 import { B3Propagator, B3InjectEncoding } from '@opentelemetry/propagator-b3';
 import { AWSXRayPropagator } from '@opentelemetry/propagator-aws-xray';
@@ -29,8 +33,6 @@ import { AWSXRayPropagator } from '@opentelemetry/propagator-aws-xray';
 import { getInstrumentations } from '../instrumentations';
 import { recordEffectiveState } from '../opamp/effective-state';
 import { OTLPTraceExporter as OTLPHttpTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
-import type * as OtlpGrpc from '@opentelemetry/exporter-trace-otlp-grpc';
-import type * as grpc from '@grpc/grpc-js';
 import { getDetectedResource } from '../resource';
 import {
   defaultServiceName,
@@ -39,21 +41,21 @@ import {
   getEnvValueByPrecedence,
   getNonEmptyEnvVar,
   ensureResourcePath,
-  readFileContent,
   resolveOtlpExporterUrl,
+  getOtlpHttpProtocol,
 } from '../utils';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import { diag, TextMapPropagator } from '@opentelemetry/api';
 import {
   CompositePropagator,
+  getNumberFromEnv,
   W3CBaggagePropagator,
   W3CTraceContextPropagator,
 } from '@opentelemetry/core';
 import { SplunkBatchSpanProcessor } from './SplunkBatchSpanProcessor';
+import { SplunkSimpleSpanProcessor } from './SplunkSimpleSpanProcessor';
 import { Resource, resourceFromAttributes } from '@opentelemetry/resources';
-import { NextJsSpanProcessor } from './NextJsSpanProcessor';
 import type {
-  NodeTracerConfig,
   SpanExporterFactory,
   StartTracingOptions,
   TracingOptions,
@@ -63,41 +65,76 @@ import {
   configGetResource,
   configGetSampler,
   configGetUriParameterCapture,
+  getBatchProcessorOptions,
   getConfigBoolean,
-  getConfigNumber,
+  getConfigLimit,
   getConfigTracerProvider,
   getNonEmptyConfigVar,
+  hasDeclarativeConfig,
 } from '../configuration';
-import type { SpanExporter as ConfigSpanExporter } from '../configuration/schema';
-import { toCompression } from '../configuration/convert';
+import type { SpanExporterConfigModel as ConfigSpanExporter } from '@opentelemetry/sdk-config';
+import { OTLPExporterBase } from '@opentelemetry/otlp-exporter-base';
+import {
+  configuredHttpExportDelegate,
+  traceTransport,
+} from '../configuration/otlp';
 import {
   DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT,
   DEFAULT_COUNT_LIMIT,
   DEFAULT_SPAN_LINK_COUNT_LIMIT,
 } from '../defaults';
 
-function createSampler(userConfig: NodeTracerConfig) {
-  if (userConfig.sampler !== undefined) {
-    return userConfig.sampler;
+function resolveSampler(configuredSampler?: Sampler): Sampler {
+  if (configuredSampler !== undefined) {
+    return configuredSampler;
   }
 
-  const configSampler = configGetSampler();
+  if (hasDeclarativeConfig()) {
+    return configGetSampler() ?? new AlwaysOnSampler();
+  }
 
-  if (configSampler === undefined) {
-    const envSampler = getNonEmptyEnvVar('OTEL_TRACES_SAMPLER');
-    if (envSampler === undefined) {
+  const sampler = getNonEmptyEnvVar('OTEL_TRACES_SAMPLER');
+  switch (sampler) {
+    case undefined:
+    case 'always_on':
       return new AlwaysOnSampler();
-    }
-    if (envSampler === 'rules') {
+    case 'rules':
       return createRuleBasedSampler(
         getNonEmptyEnvVar('OTEL_TRACES_SAMPLER_ARG')
       );
-    }
-
-    return buildSamplerFromEnv();
+    case 'always_off':
+      return new AlwaysOffSampler();
+    case 'parentbased_always_off':
+      return new ParentBasedSampler({ root: new AlwaysOffSampler() });
+    case 'parentbased_always_on':
+      return new ParentBasedSampler({ root: new AlwaysOnSampler() });
+    case 'traceidratio':
+      return new TraceIdRatioBasedSampler(getSamplerProbabilityFromEnv());
+    case 'parentbased_traceidratio':
+      return new ParentBasedSampler({
+        root: new TraceIdRatioBasedSampler(getSamplerProbabilityFromEnv()),
+      });
+    default:
+      diag.error(
+        `OTEL_TRACES_SAMPLER value "${sampler}" invalid, defaulting to "parentbased_always_on".`
+      );
+      return new ParentBasedSampler({ root: new AlwaysOnSampler() });
   }
+}
 
-  return configSampler;
+function getSamplerProbabilityFromEnv(): number {
+  const probability = getNumberFromEnv('OTEL_TRACES_SAMPLER_ARG');
+  if (probability === undefined) {
+    diag.error('OTEL_TRACES_SAMPLER_ARG is blank, defaulting to 1.');
+    return 1;
+  }
+  if (probability < 0 || probability > 1) {
+    diag.error(
+      `OTEL_TRACES_SAMPLER_ARG=${probability} was given, but it is out of range ([0..1]), defaulting to 1.`
+    );
+    return 1;
+  }
+  return probability;
 }
 
 export function _setDefaultOptions(
@@ -135,49 +172,58 @@ export function _setDefaultOptions(
   );
 
   const extraTracerConfig = options.tracerConfig || {};
+  const spanLimits = extraTracerConfig.spanLimits;
 
-  const sampler = createSampler(extraTracerConfig);
-  const tracerConfig: NodeTracerConfig = {
+  const tracerConfig: TracerProviderOptions = {
     resource,
-    sampler,
-    generalLimits: {
-      attributeCountLimit: getConfigNumber(
-        'OTEL_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      attributeValueLengthLimit: getConfigNumber(
-        'OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT',
-        DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT
-      ),
-    },
-    spanLimits: {
-      attributeValueLengthLimit: getConfigNumber(
-        'OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT',
-        DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT
-      ),
-      attributeCountLimit: getConfigNumber(
-        'OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      linkCountLimit: getConfigNumber(
-        'OTEL_SPAN_LINK_COUNT_LIMIT',
-        DEFAULT_SPAN_LINK_COUNT_LIMIT
-      ),
-      eventCountLimit: getConfigNumber(
-        'OTEL_SPAN_EVENT_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      attributePerEventCountLimit: getConfigNumber(
-        'OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-      attributePerLinkCountLimit: getConfigNumber(
-        'OTEL_LINK_ATTRIBUTE_COUNT_LIMIT',
-        DEFAULT_COUNT_LIMIT
-      ),
-    },
     ...extraTracerConfig,
+    spanLimits: {
+      attributeValueLengthLimit:
+        spanLimits?.attributeValueLengthLimit ??
+        getConfigLimit(
+          [
+            'OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT',
+            'OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT',
+          ],
+          hasDeclarativeConfig()
+            ? Infinity
+            : DEFAULT_ATTRIBUTE_VALUE_LENGTH_LIMIT
+        ),
+      attributeCountLimit:
+        spanLimits?.attributeCountLimit ??
+        getConfigLimit(
+          ['OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT', 'OTEL_ATTRIBUTE_COUNT_LIMIT'],
+          DEFAULT_COUNT_LIMIT
+        ),
+      linkCountLimit:
+        spanLimits?.linkCountLimit ??
+        getConfigLimit(
+          'OTEL_SPAN_LINK_COUNT_LIMIT',
+          hasDeclarativeConfig()
+            ? DEFAULT_COUNT_LIMIT
+            : DEFAULT_SPAN_LINK_COUNT_LIMIT
+        ),
+      eventCountLimit:
+        spanLimits?.eventCountLimit ??
+        getConfigLimit('OTEL_SPAN_EVENT_COUNT_LIMIT', DEFAULT_COUNT_LIMIT),
+      attributePerEventCountLimit:
+        spanLimits?.attributePerEventCountLimit ??
+        getConfigLimit('OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT', DEFAULT_COUNT_LIMIT),
+      attributePerLinkCountLimit:
+        spanLimits?.attributePerLinkCountLimit ??
+        getConfigLimit('OTEL_LINK_ATTRIBUTE_COUNT_LIMIT', DEFAULT_COUNT_LIMIT),
+    },
+    sampler: resolveSampler(extraTracerConfig.sampler),
   };
+
+  const idGenerator = getConfigTracerProvider()?.id_generator;
+  if (idGenerator && !extraTracerConfig.idGenerator) {
+    if (idGenerator.random === undefined)
+      throw new Error(
+        `Unsupported configured id_generator: ${Object.keys(idGenerator)[0]}`
+      );
+    tracerConfig.idGenerator = new RandomIdGenerator();
+  }
 
   const databaseTraceContextPropagationEnabled =
     options.databaseTraceContextPropagationEnabled ||
@@ -266,36 +312,22 @@ function getExporterTypes(realm: string | undefined): ExporterType[] {
 export function defaultSpanExporterFactory(
   realm: string | undefined
 ): SpanExporterFactory {
-  const configTracerProvider = getConfigTracerProvider();
-
-  if (configTracerProvider === undefined) {
-    const exporterTypes = getExporterTypes(realm);
-    return (options) => {
-      const factories = exporterTypes.map((t) => SpanExporterMap[t]);
-      return factories.flatMap((factory) => factory(options));
-    };
+  if (hasDeclarativeConfig()) {
+    return () => [];
   }
 
-  return () => [];
+  const exporterTypes = getExporterTypes(realm);
+  return (options) => {
+    const factories = exporterTypes.map((t) => SpanExporterMap[t]);
+    return factories.flatMap((factory) => factory(options));
+  };
 }
 
 export function otlpSpanExporterFactory(options: TracingOptions): SpanExporter {
-  let protocol = getEnvValueByPrecedence([
-    'OTEL_EXPORTER_OTLP_TRACES_PROTOCOL',
-    'OTEL_EXPORTER_OTLP_PROTOCOL',
-  ]);
-
+  getOtlpHttpProtocol('TRACES');
   let endpoint = options.endpoint;
 
-  const accessToken = options.accessToken;
-
   if (options.realm !== undefined) {
-    if (protocol !== undefined && protocol !== 'http/protobuf') {
-      diag.warn(
-        `OTLP span exporter factory: defaulting protocol to 'http/protobuf' instead of ${protocol} due to realm being defined.`
-      );
-    }
-
     const envEndpoint = getEnvValueByPrecedence([
       'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
       'OTEL_EXPORTER_OTLP_ENDPOINT',
@@ -303,7 +335,6 @@ export function otlpSpanExporterFactory(options: TracingOptions): SpanExporter {
 
     if (endpoint === undefined && envEndpoint === undefined) {
       endpoint = `https://ingest.${options.realm}.observability.splunkcloud.com/v2/trace/otlp`;
-      protocol = 'http/protobuf';
     } else {
       diag.warn(
         'OTLP span exporter factory: Realm value ignored (full endpoint URL has been specified).'
@@ -311,152 +342,58 @@ export function otlpSpanExporterFactory(options: TracingOptions): SpanExporter {
     }
   }
 
-  protocol = protocol ?? 'http/protobuf';
-
   // Record the final traces endpoint the exporter will actually use (including
   // any signal path the SDK appends and the OTEL_EXPORTER_OTLP_* env vars it
   // reads internally) for OpAMP effective-config reporting.
   recordEffectiveState({
     tracesEndpoint: resolveOtlpExporterUrl({
       endpoint,
-      protocol,
       signalEndpointKey: 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
       resourcePath: '/v1/traces',
     }),
   });
 
-  switch (protocol) {
-    case 'grpc': {
-      const grpcModule: typeof grpc = require('@grpc/grpc-js');
-      const otlpGrpc: typeof OtlpGrpc = require('@opentelemetry/exporter-trace-otlp-grpc');
-      const metadata = new grpcModule.Metadata();
-      if (accessToken) {
-        // for forward compatibility, is not currently supported
-        metadata.set('X-SF-TOKEN', accessToken);
+  const headers = options.accessToken
+    ? {
+        'X-SF-TOKEN': options.accessToken,
       }
-      return new otlpGrpc.OTLPTraceExporter({
-        url: endpoint,
-        metadata,
-      });
-    }
-    case 'http/protobuf': {
-      const headers = accessToken
-        ? {
-            'X-SF-TOKEN': accessToken,
-          }
-        : undefined;
-      const url = ensureResourcePath(endpoint, '/v1/traces');
-      return new OTLPHttpTraceExporter({
-        url,
-        headers,
-      });
-    }
-    default:
-      throw new Error(
-        `Expected OTLP protocol to be either grpc or http/protobuf, got ${protocol}.`
-      );
-  }
+    : undefined;
+  const url = ensureResourcePath(endpoint, '/v1/traces');
+  return new OTLPHttpTraceExporter({
+    url,
+    headers,
+  });
 }
 
 export function consoleSpanExporterFactory(): SpanExporter {
   return new ConsoleSpanExporter();
 }
 
-function toSpanExporter(
-  configExporter: ConfigSpanExporter
-): SpanExporter | undefined {
+function toSpanExporter(configExporter: ConfigSpanExporter): SpanExporter {
+  if (configExporter.console !== undefined) return new ConsoleSpanExporter();
   if (configExporter.otlp_http !== undefined) {
-    const otlpHttp = configExporter.otlp_http;
-    const configHeaders = otlpHttp.headers || [];
-    const headers: Record<string, string> = {};
-
-    for (const header of configHeaders) {
-      if (header.value !== null) {
-        headers[header.name] = header.value;
-      }
-    }
-
-    const url = ensureResourcePath(otlpHttp.endpoint, '/v1/traces');
-    return new OTLPHttpTraceExporter({
-      url,
-      headers,
-      timeoutMillis: otlpHttp.timeout ?? undefined,
-      compression: toCompression(otlpHttp.compression),
-      httpAgentOptions: {
-        ca: readFileContent(otlpHttp.tls?.ca_file),
-        cert: readFileContent(otlpHttp.tls?.cert_file),
-        key: readFileContent(otlpHttp.tls?.key_file),
-      },
-    });
-  } else if (configExporter.otlp_grpc !== undefined) {
-    const cfgGrpc = configExporter.otlp_grpc;
-    const GrpcModule: typeof grpc = require('@grpc/grpc-js');
-    const otlpGrpc: typeof OtlpGrpc = require('@opentelemetry/exporter-trace-otlp-grpc');
-
-    const metadata = new GrpcModule.Metadata();
-
-    for (const header of cfgGrpc.headers || []) {
-      if (header.value !== null) {
-        metadata.set(header.name, header.value);
-      }
-    }
-
-    const credentials =
-      cfgGrpc.tls === undefined
-        ? undefined
-        : GrpcModule.credentials.createSsl(
-            readFileContent(cfgGrpc.tls?.cert_file),
-            readFileContent(cfgGrpc.tls?.key_file),
-            readFileContent(cfgGrpc.tls?.ca_file)
-          );
-
-    return new otlpGrpc.OTLPTraceExporter({
-      url: cfgGrpc.endpoint ?? undefined,
-      metadata,
-      timeoutMillis: cfgGrpc.timeout ?? undefined,
-      compression: toCompression(cfgGrpc.compression),
-      credentials,
-    });
-  } else if (configExporter.console !== undefined) {
-    return new ConsoleSpanExporter();
-  } else if (configExporter['otlp_file/development'] !== undefined) {
-    diag.warn('span exporter "otlp_file/development" is not supported');
-  } else if (configExporter.zipkin !== undefined) {
-    diag.warn('span exporter "zipkin" is not supported');
+    return new OTLPExporterBase(
+      configuredHttpExportDelegate(configExporter.otlp_http, traceTransport)
+    );
   }
-
-  return undefined;
+  throw new Error(
+    `Unsupported configured span exporter: ${Object.keys(configExporter)[0]}. Use otlp_http or console.`
+  );
 }
 
 export function defaultSpanProcessorFactory(
   options: TracingOptions
 ): SpanProcessor[] {
   const configTracerProvider = getConfigTracerProvider();
-
-  const nextJsFixEnabled = getConfigBoolean('SPLUNK_NEXTJS_FIX_ENABLED', false);
-
   if (configTracerProvider === undefined) {
-    let exporters: SpanExporter | SpanExporter[] = [];
-
     const spanExporters = options.spanExporterFactory(options);
-
-    if (!Array.isArray(spanExporters)) {
-      exporters = [spanExporters];
-    } else {
-      exporters = spanExporters;
-    }
-
-    const processors: SpanProcessor[] = [];
-
-    if (nextJsFixEnabled) {
-      processors.push(new NextJsSpanProcessor());
-    }
-
-    for (const exporter of exporters) {
-      processors.push(new SplunkBatchSpanProcessor(exporter));
-    }
-
-    return processors;
+    const exporters = Array.isArray(spanExporters)
+      ? spanExporters
+      : [spanExporters];
+    const batchOptions = getBatchProcessorOptions('OTEL_BSP');
+    return exporters.map(
+      (exporter) => new SplunkBatchSpanProcessor({ exporter, ...batchOptions })
+    );
   }
 
   const processors: SpanProcessor[] = [];
@@ -468,22 +405,20 @@ export function defaultSpanProcessorFactory(
 
       const exporter = toSpanExporter(configExporter);
 
-      if (exporter !== undefined) {
-        processors.push(
-          new SplunkBatchSpanProcessor(exporter, {
-            maxExportBatchSize: batch.max_export_batch_size ?? undefined,
-            scheduledDelayMillis: batch.schedule_delay ?? undefined,
-            exportTimeoutMillis: batch.export_timeout ?? undefined,
-            maxQueueSize: batch.max_queue_size ?? undefined,
-          })
-        );
-      }
+      processors.push(
+        new SplunkBatchSpanProcessor({
+          exporter,
+          ...getBatchProcessorOptions('OTEL_BSP', batch),
+        })
+      );
     } else if (processor.simple !== undefined) {
       const exporter = toSpanExporter(processor.simple?.exporter);
 
-      if (exporter !== undefined) {
-        processors.push(new SimpleSpanProcessor({ exporter }));
-      }
+      processors.push(new SplunkSimpleSpanProcessor({ exporter }));
+    } else {
+      throw new Error(
+        `Unsupported configured span processor: ${Object.keys(processor)[0]}`
+      );
     }
   }
 
@@ -527,7 +462,11 @@ export function defaultPropagatorFactory(
       case 'xray':
         propagators.push(new AWSXRayPropagator());
         break;
+      case 'none':
+        break;
       default:
+        if (hasDeclarativeConfig())
+          throw new Error(`Unsupported configured propagator: ${propagator}`);
         break;
     }
   }

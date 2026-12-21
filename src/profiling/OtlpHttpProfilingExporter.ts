@@ -24,27 +24,32 @@ import { Resource, resourceFromAttributes } from '@opentelemetry/resources';
 import {
   hrTime,
   InstrumentationScope,
+  SDK_INFO,
   suppressTracing,
 } from '@opentelemetry/core';
-import { dependencies } from '../../package.json';
-import type { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
+import { OTLPExporterBase } from '@opentelemetry/otlp-exporter-base';
+import {
+  configuredHttpExportDelegate,
+  logTransport,
+} from '../configuration/otlp';
+import { hasDeclarativeConfig } from '../configuration';
 import {
   ATTR_TELEMETRY_SDK_LANGUAGE,
   ATTR_TELEMETRY_SDK_VERSION,
 } from '@opentelemetry/semantic-conventions';
 import { serialize, serializeHeapProfile, encode } from './utils';
-import { ReadableLogRecord } from '@opentelemetry/sdk-logs';
+import {
+  type LogRecordExporter,
+  ReadableLogRecord,
+} from '@opentelemetry/sdk-logs';
 
 export type ProfilerInstrumentationSource = 'continuous' | 'snapshot';
 
 export interface ExporterOptions {
-  callstackInterval: number;
   endpoint: string;
   instrumentationSource: ProfilerInstrumentationSource;
   resource: Resource;
 }
-
-const OTEL_SDK_VERSION = dependencies['@opentelemetry/core'];
 
 function countSamples(stacktraces: ProfilingStacktrace[]) {
   let sampleCount = 0;
@@ -81,19 +86,22 @@ function createEndpoint(endpoint: string) {
 const OTEL_PROFILING_VERSION = '0.1.0';
 
 export class OtlpHttpProfilingExporter implements ProfilingExporter {
-  _callstackInterval: number;
   _endpoint: string;
-  _exporter: OTLPLogExporter | undefined;
+  _exporter: LogRecordExporter | undefined;
   _resource: Resource;
   _instrumentationSource: ProfilerInstrumentationSource;
   _scope: InstrumentationScope;
 
   constructor(options: ExporterOptions) {
-    this._callstackInterval = options.callstackInterval;
     this._endpoint = createEndpoint(options.endpoint);
+    if (hasDeclarativeConfig()) {
+      this._exporter = new OTLPExporterBase(
+        configuredHttpExportDelegate({ endpoint: this._endpoint }, logTransport)
+      );
+    }
     this._resource = resourceFromAttributes({
-      [ATTR_TELEMETRY_SDK_LANGUAGE]: 'node',
-      [ATTR_TELEMETRY_SDK_VERSION]: OTEL_SDK_VERSION,
+      [ATTR_TELEMETRY_SDK_LANGUAGE]: SDK_INFO[ATTR_TELEMETRY_SDK_LANGUAGE],
+      [ATTR_TELEMETRY_SDK_VERSION]: SDK_INFO[ATTR_TELEMETRY_SDK_VERSION],
     }).merge(options.resource);
     this._instrumentationSource = options.instrumentationSource;
 
@@ -115,9 +123,7 @@ export class OtlpHttpProfilingExporter implements ProfilingExporter {
       this._instrumentationSource
     );
 
-    return encode(
-      serialize(profile, { samplingPeriodMillis: this._callstackInterval })
-    )
+    return encode(serialize(profile))
       .then((serializedProfile) => {
         const ts = hrTime();
 
@@ -184,7 +190,7 @@ export class OtlpHttpProfilingExporter implements ProfilingExporter {
       });
   }
 
-  _getExporter(): OTLPLogExporter {
+  _getExporter(): LogRecordExporter {
     if (this._exporter !== undefined) {
       return this._exporter;
     }

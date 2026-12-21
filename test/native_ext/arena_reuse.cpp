@@ -18,7 +18,6 @@
 
 #include <assert.h>
 #include <set>
-#include <stdlib.h>
 
 static std::set<ArenaNode*> allPages(const PagedArena& arena) {
   std::set<ArenaNode*> pages;
@@ -53,5 +52,7 @@ int main() {
   for (int i = 0; i < 3; i++) assert(PagedArenaAlloc(&arena, 96));
   assert(allPages(arena) == original);
 
-  for (ArenaNode* node : original) free(node);
+  PagedArenaDestroy(&arena);
+  assert(arena.head == nullptr);
+  assert(arena.current == nullptr);
 }

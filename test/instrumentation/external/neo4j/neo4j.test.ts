@@ -18,14 +18,21 @@ import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import {
   context,
   ROOT_CONTEXT,
+  metrics,
   SpanStatusCode,
   trace,
 } from '@opentelemetry/api';
 import { Neo4jInstrumentation } from '../../../../src/instrumentations/external/neo4j';
 import {
-  ATTR_DB_OPERATION,
-  ATTR_DB_STATEMENT,
-} from '../../../../src/instrumentations/external/neo4j/semconv';
+  ATTR_DB_OPERATION_NAME,
+  ATTR_DB_QUERY_TEXT,
+} from '@opentelemetry/semantic-conventions';
+import {
+  AggregationTemporality,
+  DataPointType,
+  MeterProvider,
+} from '@opentelemetry/sdk-metrics';
+import { TestMetricReader } from '../../../utils';
 import { map, mergeMap } from 'rxjs/operators';
 // eslint-disable-next-line n/no-extraneous-import
 import { concat } from 'rxjs';
@@ -116,12 +123,9 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
 
       const span = getSingleSpan();
       assertSpan(span);
-      assert.strictEqual(span.name, 'CREATE neo4j');
-      assert.strictEqual(span.attributes[ATTR_DB_OPERATION], 'CREATE');
-      assert.strictEqual(
-        span.attributes[ATTR_DB_STATEMENT],
-        'CREATE (n:MyLabel) RETURN n'
-      );
+      assert.strictEqual(span.name, 'neo4j');
+      assert.strictEqual(span.attributes[ATTR_DB_OPERATION_NAME], undefined);
+      assert.strictEqual(span.attributes[ATTR_DB_QUERY_TEXT], undefined);
     });
 
     it('instruments "run" with subscribe', (_ctx, done) => {
@@ -132,11 +136,11 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
           onCompleted: () => {
             const span = getSingleSpan();
             assertSpan(span);
-            assert.strictEqual(span.attributes[ATTR_DB_OPERATION], 'CREATE');
             assert.strictEqual(
-              span.attributes[ATTR_DB_STATEMENT],
-              'CREATE (n:MyLabel) RETURN n'
+              span.attributes[ATTR_DB_OPERATION_NAME],
+              undefined
             );
+            assert.strictEqual(span.attributes[ATTR_DB_QUERY_TEXT], undefined);
             done();
           },
         });
@@ -146,9 +150,15 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
       try {
         await driver.session().run('NOT_EXISTS_OPERATION');
       } catch (err) {
+        assert.ok(err instanceof Error && 'code' in err);
         const span = getSingleSpan();
         assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
         assert.strictEqual(span.status.message, err.message);
+        assert.strictEqual(span.attributes['error.type'], err.code);
+        assert.strictEqual(
+          span.attributes['db.response.status_code'],
+          err.code
+        );
         return;
       }
       throw Error('should not be here');
@@ -160,9 +170,15 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
         .run('NOT_EXISTS_OPERATION')
         .subscribe({
           onError: (err) => {
+            assert.ok('code' in err);
             const span = getSingleSpan();
             assert.strictEqual(span.status.code, SpanStatusCode.ERROR);
             assert.strictEqual(span.status.message, err.message);
+            assert.strictEqual(span.attributes['error.type'], err.code);
+            assert.strictEqual(
+              span.attributes['db.response.status_code'],
+              err.code
+            );
             done();
           },
         });
@@ -175,7 +191,7 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
         .subscribe({
           onKeys: (keys) => {
             const span = getSingleSpan();
-            assertSpan(span);
+            assertSpan(span, false);
             assert.deepStrictEqual(keys, ['n']);
             done();
           },
@@ -214,15 +230,130 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
       assert.strictEqual(spans.length, 3);
       for (const span of spans) {
         assertSpan(span);
-        assert.strictEqual(span.attributes[ATTR_DB_OPERATION], 'MATCH');
+        assert.strictEqual(span.attributes[ATTR_DB_OPERATION_NAME], undefined);
       }
     });
 
-    it('captures operation with trailing white spaces', async () => {
+    it('keeps multi-clause query text out of operation names', async () => {
       await driver.session().run('  MATCH (k) RETURN k ');
       const span = getSingleSpan();
-      assert.strictEqual(span.attributes[ATTR_DB_OPERATION], 'MATCH');
+      assert.strictEqual(span.attributes[ATTR_DB_OPERATION_NAME], undefined);
     });
+
+    it('accepts query objects and captures templates independently of parameter values', async () => {
+      const session = driver.session({ database: 'neo4j' });
+      const text = 'RETURN $name AS name';
+      let completions = 0;
+      instrumentation.setConfig({
+        responseHook(span, result) {
+          completions++;
+          assert.ok(result.summary.database);
+          span.setAttribute('records', result.records.length);
+        },
+      });
+      try {
+        const result = await session.run({
+          text,
+          parameters: { name: 'private-value' },
+        });
+        assert.equal(result.records[0].get('name'), 'private-value');
+        const span = getSingleSpan();
+        assert.equal(span.attributes['db.query.text'], text);
+        assert.equal(span.attributes['records'], 1);
+        assert.equal(completions, 1);
+        assert.equal(span.attributes['network.peer.port'], 11011);
+        assert.equal(
+          JSON.stringify(span.attributes).includes('private-value'),
+          false
+        );
+
+        exporter.reset();
+        await session.run("RETURN $name, 'private-literal'", { name: 'other' });
+        assert.equal(getSingleSpan().attributes['db.query.text'], undefined);
+        exporter.reset();
+        instrumentation.setConfig({ captureQueryText: true });
+        await session.run('RETURN 123');
+        assert.equal(getSingleSpan().attributes['db.query.text'], 'RETURN 123');
+        exporter.reset();
+        instrumentation.setConfig({ captureQueryText: false });
+        await session.run(text, { name: 'other' });
+        assert.equal(getSingleSpan().attributes['db.query.text'], undefined);
+      } finally {
+        await session.close();
+      }
+    });
+
+    it('uses the configured and resolved namespace and records one duration per operation', async () => {
+      const reader = new TestMetricReader(AggregationTemporality.CUMULATIVE);
+      const meters = new MeterProvider({ readers: [reader] });
+      instrumentation.setMeterProvider(meters);
+      const session = driver.session({ database: 'system' });
+      try {
+        await session.run('SHOW DATABASES');
+        await assert.rejects(session.run('INVALID CYPHER'));
+        const spans = getTestSpans();
+        assert.equal(spans.length, 2);
+        for (const span of spans) assert.equal(span.name, 'system');
+        const { resourceMetrics } = await reader.collect();
+        const [metric] = resourceMetrics.scopeMetrics[0].metrics;
+        assert.equal(metric.descriptor.name, 'db.client.operation.duration');
+        assert.equal(metric.descriptor.unit, 's');
+        assert.ok(metric.dataPointType === DataPointType.HISTOGRAM);
+        assert.equal(metric.dataPoints.length, 2);
+        for (const point of metric.dataPoints) {
+          const code = point.attributes['error.type'];
+          assert.deepEqual(point.attributes, {
+            'db.system.name': 'neo4j',
+            'db.namespace': 'system',
+            'server.address': 'localhost',
+            'server.port': 11011,
+            ...(typeof code === 'string' && {
+              'db.response.status_code': code,
+              'error.type': code,
+            }),
+          });
+          assert.equal(point.value.count, 1);
+          const [seconds, nanos] = spans[code ? 1 : 0].duration;
+          assert.ok(
+            Math.abs(point.value.sum! - (seconds + nanos / 1e9)) < 1e-9
+          );
+        }
+      } finally {
+        await session.close();
+        instrumentation.setMeterProvider(metrics.getMeterProvider());
+        await meters.shutdown();
+      }
+    });
+
+    it(
+      'ends a streamed query once when its records have been consumed',
+      {
+        skip:
+          typeof neo4j.types.Result.prototype[Symbol.asyncIterator] !==
+          'function',
+      },
+      async () => {
+        const session = driver.session({ database: 'neo4j' });
+        const records = [];
+        try {
+          for await (const record of session.run(
+            'UNWIND $names AS name RETURN name',
+            { names: ['one', 'two'] }
+          )) {
+            records.push(record.get('name'));
+          }
+          assert.deepEqual(records, ['one', 'two']);
+          const span = getSingleSpan();
+          assertSpan(span);
+          assert.equal(
+            span.attributes['db.query.text'],
+            'UNWIND $names AS name RETURN name'
+          );
+        } finally {
+          await session.close();
+        }
+      }
+    );
 
     it('does not capture any span when ignoreOrphanedSpans is set to true', async () => {
       instrumentation.setConfig({ ignoreOrphanedSpans: true });
@@ -326,11 +457,8 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
       });
       const span = getSingleSpan();
       assertSpan(span);
-      assert.strictEqual(span.attributes[ATTR_DB_OPERATION], 'MATCH');
-      assert.strictEqual(
-        span.attributes[ATTR_DB_STATEMENT],
-        'MATCH (person:Person) RETURN person.name AS name'
-      );
+      assert.strictEqual(span.attributes[ATTR_DB_OPERATION_NAME], undefined);
+      assert.strictEqual(span.attributes[ATTR_DB_QUERY_TEXT], undefined);
     });
 
     it('instruments session writeTransaction', async () => {
@@ -339,11 +467,8 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
       });
       const span = getSingleSpan();
       assertSpan(span);
-      assert.strictEqual(span.attributes[ATTR_DB_OPERATION], 'MATCH');
-      assert.strictEqual(
-        span.attributes[ATTR_DB_STATEMENT],
-        'MATCH (person:Person) RETURN person.name AS name'
-      );
+      assert.strictEqual(span.attributes[ATTR_DB_OPERATION_NAME], undefined);
+      assert.strictEqual(span.attributes[ATTR_DB_QUERY_TEXT], undefined);
     });
 
     it('instruments explicit transactions', async () => {
@@ -391,7 +516,7 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
             const span = getSingleSpan();
             assertSpan(span);
             assert.strictEqual(
-              span.attributes[ATTR_DB_STATEMENT],
+              span.attributes[ATTR_DB_QUERY_TEXT],
               'MERGE (james:Person {name: $nameParam}) RETURN james.name AS name'
             );
             done();
@@ -439,10 +564,7 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
           next: () => {},
           complete: () => {
             const span = getSingleSpan();
-            assert.strictEqual(
-              span.attributes[ATTR_DB_STATEMENT],
-              'MATCH (person:Person) RETURN person.name AS name'
-            );
+            assert.strictEqual(span.attributes[ATTR_DB_QUERY_TEXT], undefined);
             done();
           },
           error: () => {},
@@ -463,10 +585,7 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
           complete: () => {
             const span = getSingleSpan();
             assertSpan(span);
-            assert.strictEqual(
-              span.attributes[ATTR_DB_STATEMENT],
-              'MATCH (person:Person) RETURN person.name AS name'
-            );
+            assert.strictEqual(span.attributes[ATTR_DB_QUERY_TEXT], undefined);
             done();
           },
           error: () => {},
@@ -548,4 +667,30 @@ describe('neo4j instrumentation', { skip: !shouldTest }, () => {
       assertSpan(span);
     });
   });
+});
+
+it('preserves synchronous driver validation errors without inventing a database', async () => {
+  setInstrumentation(instrumentation);
+  exporter.reset();
+  const driver = neo4j.driver('bolt://localhost:7687');
+  const session = driver.session();
+  try {
+    assert.throws(
+      () => session.run(''),
+      (error) => {
+        assert.ok(error instanceof Error);
+        const [span] = getTestSpans();
+        assert.equal(span.status.code, SpanStatusCode.ERROR);
+        assert.equal(span.attributes['error.type'], error.name);
+        assert.equal(span.attributes['db.namespace'], undefined);
+        assert.equal(span.attributes['db.response.status_code'], undefined);
+        assert.equal(span.attributes['server.port'], undefined);
+        assert.equal(span.name, 'localhost');
+        return true;
+      }
+    );
+  } finally {
+    await session.close();
+    await driver.close();
+  }
 });

@@ -1,13 +1,14 @@
 #include "profiling.h"
+#include "cpu_profile_stack_cache.h"
 #include "khash.h"
 #include "memory_profiling.h"
 #include "tinystl/vector.h"
+#include "trace_id_set.h"
 #include "util/arena.h"
 #include "util/hex.h"
 #include "util/modp_numtoa.h"
 #include "util/platform.h"
-#include "xxhash/xxh3.h"
-#include <cstdint>
+#include <stdint.h>
 #include <inttypes.h>
 #include <nan.h>
 #include <stdio.h>
@@ -133,7 +134,6 @@ SpanActivation *ActivationStackPop(ActivationStack *stack) {
 }
 
 KHASH_MAP_INIT_INT(ActivationStack, ActivationStack);
-KHASH_SET_INIT_INT64(TraceIdFilter);
 
 // Maximum offset in nanoseconds from profiling start from which a sample is
 // considered always valid.
@@ -153,11 +153,12 @@ struct Profiling {
   bool running;
   bool recordDebugInfo;
   bool onlyFilteredStacktraces;
-  int64_t samplingIntervalNanos;
+  int32_t samplingIntervalMicros;
+  int32_t activeSamplingIntervalMicros;
   int32_t profilerSeq;
   int32_t handle;
   khash_t(ActivationStack) * spanActivations;
-  khash_t(TraceIdFilter) * traceIdFilter;
+  TraceIdSet::Table *traceIdFilter;
   // The name/prefix given via JS.
   char name[64];
 
@@ -214,7 +215,7 @@ void ProfilingInit(Profiling *profiling, const char *name, size_t name_length) {
   const size_t kArenaPageSize = 1024ULL * 1024ULL * 64ULL;
   PagedArenaInit(&profiling->arena, kArenaPageSize);
   profiling->spanActivations = kh_init(ActivationStack);
-  profiling->traceIdFilter = kh_init(TraceIdFilter);
+  profiling->traceIdFilter = TraceIdSet::Create();
 
   snprintf(profiling->name, sizeof(profiling->name), "%.*s", (int)name_length,
            name);
@@ -331,11 +332,17 @@ void InsertActivation(Profiling *profiling, SpanActivation *activation) {
   }
 }
 
-void V8StartProfiling(v8::CpuProfiler *profiler, const char *title) {
+void V8StartProfiling(Profiling *profiling, const char *title) {
+  if (!profiling->running || profiling->activeSamplingIntervalMicros !=
+                                 profiling->samplingIntervalMicros) {
+    profiling->profiler->SetSamplingInterval(profiling->samplingIntervalMicros);
+    profiling->activeSamplingIntervalMicros = profiling->samplingIntervalMicros;
+  }
   v8::Local<v8::String> v8Title = Nan::New(title).ToLocalChecked();
   const bool recordSamples = true;
-  profiler->StartProfiling(v8Title, v8::kLeafNodeLineNumbers, recordSamples,
-                           v8::CpuProfilingOptions::kNoSampleLimit);
+  profiling->profiler->StartProfiling(v8Title, v8::kLeafNodeLineNumbers,
+                                      recordSamples,
+                                      v8::CpuProfilingOptions::kNoSampleLimit);
 }
 
 void ProfileTitle(char *buffer, size_t length, const char *prefix,
@@ -355,18 +362,12 @@ struct ProfilingOptions {
 // Defined below; reused profilers are reset before restart (see StartProfiling).
 void ProfilingReset(Profiling *profiling);
 
-// Applies the (re)configurable knobs to an existing profiler. Split out so a
-// reused profiler (see StartProfiling) can pick up a changed sampling interval
-// without reallocating; the sampling interval is only honored by the next
-// StartProfiling because v8 bakes it in at start.
 void ApplyProfilingOptions(Profiling *profiling,
                            const ProfilingOptions *options) {
   profiling->recordDebugInfo = options->recordDebugInfo;
   profiling->onlyFilteredStacktraces = options->onlyFilteredStacktraces;
   profiling->maxSampleCutoffDelayNanos = options->maxSampleCutoffDelayNanos;
-  profiling->samplingIntervalNanos =
-      int64_t(options->samplingIntervalMicros) * 1000L;
-  profiling->profiler->SetSamplingInterval(options->samplingIntervalMicros);
+  profiling->samplingIntervalMicros = options->samplingIntervalMicros;
 }
 
 Profiling *SetupProfiling(const ProfilingOptions *options,
@@ -378,17 +379,21 @@ Profiling *SetupProfiling(const ProfilingOptions *options,
   }
 
   ProfilingInit(profiling, options->name, options->name_length);
-  profiling->profiler = v8::CpuProfiler::New(isolate);
-
-  PagedArenaReset(&profiling->arena);
-  profiling->activationPeriod = NewActivationPeriod(profiling);
+  if (profiling->arena.head && profiling->spanActivations &&
+      profiling->traceIdFilter) {
+    profiling->activationPeriod = NewActivationPeriod(profiling);
+  }
 
   if (!profiling->activationPeriod) {
     globals.profilers.pop_back();
+    TraceIdSet::Destroy(profiling->traceIdFilter);
+    kh_destroy(ActivationStack, profiling->spanActivations);
+    PagedArenaDestroy(&profiling->arena);
     free(profiling);
     return nullptr;
   }
 
+  profiling->profiler = v8::CpuProfiler::New(isolate);
   ApplyProfilingOptions(profiling, options);
 
   return profiling;
@@ -496,9 +501,7 @@ NAN_METHOD(GetOrCreateCpuProfiler) {
 
   if (profiling) {
     ApplyProfilingOptions(profiling, &opts);
-    // Only reset accumulated state when the profiler is not mid-run: a running
-    // profiler's activation stack/arena are in use, and callers reconfigure the
-    // interval while stopped anyway.
+    // A running profiler still owns the activations for its current recording.
     if (!profiling->running) {
       ProfilingReset(profiling);
     }
@@ -512,6 +515,20 @@ NAN_METHOD(GetOrCreateCpuProfiler) {
   }
 
   info.GetReturnValue().Set(profiling->handle);
+}
+
+NAN_METHOD(GetSamplingInterval) {
+  if (!info[0]->IsInt32()) {
+    return;
+  }
+  const auto *profiling =
+      GetProfilingByHandle(info[0].As<v8::Int32>()->Value());
+  if (profiling) {
+    const int32_t micros = profiling->running
+                               ? profiling->activeSamplingIntervalMicros
+                               : profiling->samplingIntervalMicros;
+    info.GetReturnValue().Set(micros);
+  }
 }
 
 NAN_METHOD(StartCpuProfiler) {
@@ -535,7 +552,7 @@ NAN_METHOD(StartCpuProfiler) {
   profiling->activationDepth = 0;
   profiling->startTime = HrTime();
   profiling->wallStartTime = MicroSecondsSinceEpoch() * 1000L;
-  V8StartProfiling(profiling->profiler, title);
+  V8StartProfiling(profiling, title);
   profiling->sampleCutoffPoint = HrTime();
   profiling->running = true;
 
@@ -544,54 +561,24 @@ NAN_METHOD(StartCpuProfiler) {
 }
 
 NAN_METHOD(AddTraceIdFilter) {
-  info.GetReturnValue().SetUndefined();
-
-  if (info.Length() < 2 || !info[1]->IsString()) {
+  if (!info[0]->IsInt32()) {
+    info.GetReturnValue().Set(false);
     return;
   }
-
-  auto handle = Nan::To<int32_t>(info[0]).ToChecked();
-
-  Profiling *profiling = GetProfilingByHandle(handle);
-
-  if (!profiling) {
-    return;
-  }
-
-  auto traceId = Nan::MaybeLocal<v8::String>(info[1].As<v8::String>()).ToLocalChecked();
-  //auto traceId = Nan::To<v8::String>(info[1]).ToLocalChecked();
-  v8::String::Utf8Value traceIdUtf8(info.GetIsolate(), traceId);
-
-  uint64_t hash = XXH3_64bits(*traceIdUtf8, traceIdUtf8.length());
-
-  int ret;
-  kh_put(TraceIdFilter, profiling->traceIdFilter, hash, &ret);
-
-  return;
+  auto *profiling = GetProfilingByHandle(info[0].As<v8::Int32>()->Value());
+  TraceIdSet::Id id;
+  info.GetReturnValue().Set(
+      profiling && TraceIdSet::ReadIdArgument(info, &id) &&
+      TraceIdSet::Add(profiling->traceIdFilter, id));
 }
 
 NAN_METHOD(RemoveTraceIdFilter) {
-  info.GetReturnValue().SetUndefined();
-  auto handle = Nan::To<int32_t>(info[0]).ToChecked();
-
-  Profiling *profiling = GetProfilingByHandle(handle);
-
-  if (!profiling) {
-    return;
+  auto handle = Nan::To<int32_t>(info[0]).FromMaybe(-1);
+  auto *profiling = GetProfilingByHandle(handle);
+  TraceIdSet::Id id;
+  if (profiling && TraceIdSet::ReadIdArgument(info, &id)) {
+    TraceIdSet::Remove(profiling->traceIdFilter, id);
   }
-
-  auto traceId = Nan::To<v8::String>(info[1]).ToLocalChecked();
-  v8::String::Utf8Value traceIdUtf8(info.GetIsolate(), traceId);
-
-  uint64_t traceIdHash = XXH3_64bits(*traceIdUtf8, traceIdUtf8.length());
-
-  khiter_t it = kh_get(TraceIdFilter, profiling->traceIdFilter, traceIdHash);
-
-  if (it != kh_end(profiling->traceIdFilter)) {
-    kh_del(TraceIdFilter, profiling->traceIdFilter, it);
-  }
-
-  return;
 }
 
 NAN_METHOD(StartProfiling) {
@@ -633,7 +620,7 @@ NAN_METHOD(StartProfiling) {
   profiling->activationDepth = 0;
   profiling->startTime = HrTime();
   profiling->wallStartTime = MicroSecondsSinceEpoch() * 1000L;
-  V8StartProfiling(profiling->profiler, title);
+  V8StartProfiling(profiling, title);
   profiling->sampleCutoffPoint = HrTime();
   profiling->running = true;
 
@@ -752,7 +739,10 @@ v8::Local<v8::Array> makeStackLine(const v8::CpuProfileNode *node) {
 }
 
 void ProfilingBuildStacktraces(Profiling *profiling, v8::CpuProfile *profile,
+                               int32_t samplingIntervalMicros,
                                v8::Local<v8::Object> profilingData) {
+  auto *isolate = v8::Isolate::GetCurrent();
+  CpuProfileStackCache stacks(isolate, makeStackLine);
   auto jsTraces = Nan::New<v8::Array>();
   Nan::Set(profilingData, Nan::New("stacktraces").ToLocalChecked(), jsTraces);
 
@@ -762,6 +752,9 @@ void ProfilingBuildStacktraces(Profiling *profiling, v8::CpuProfile *profile,
 
   Nan::Set(profilingData, Nan::New("startTimeNanos").ToLocalChecked(),
            Nan::New(startTimeNanos, startTimeNanosLen).ToLocalChecked());
+  Nan::Set(profilingData,
+           Nan::New("samplingIntervalMicroseconds").ToLocalChecked(),
+           Nan::New(samplingIntervalMicros));
 
 #if PROFILER_DEBUG_EXPORT
   {
@@ -775,6 +768,7 @@ void ProfilingBuildStacktraces(Profiling *profiling, v8::CpuProfile *profile,
 
   int32_t traceCount = 0;
 
+  const int64_t samplingIntervalNanos = int64_t(samplingIntervalMicros) * 1000;
   int64_t nextSampleTs = profile->GetStartTime() * 1000LL;
   for (int i = 0; i < profile->GetSamplesCount(); i++) {
     int64_t monotonicTs = profile->GetSampleTimestamp(i) * 1000LL;
@@ -791,38 +785,20 @@ void ProfilingBuildStacktraces(Profiling *profiling, v8::CpuProfile *profile,
       continue;
     }
 
-    nextSampleTs += profiling->samplingIntervalNanos;
-
-    const v8::CpuProfileNode *sample = profile->GetSample(i);
-
-    auto stackTraceLines = Nan::New<v8::Array>();
-    int32_t stackTraceLineCount = 0;
-    Nan::Set(stackTraceLines, stackTraceLineCount++, makeStackLine(sample));
+    nextSampleTs += samplingIntervalNanos;
 
     int64_t monotonicDelta = monotonicTs - profiling->startTime;
     int64_t sampleTimestamp = profiling->wallStartTime + monotonicDelta;
-
-    const v8::CpuProfileNode *parent = sample->GetParent();
-    while (parent) {
-      const v8::CpuProfileNode *next = parent->GetParent();
-
-      // Skip the root node as it does not contain useful information.
-      if (next) {
-        Nan::Set(stackTraceLines, stackTraceLineCount++, makeStackLine(parent));
-      }
-
-      parent = next;
-    }
-
     char tsBuf[32];
     size_t tsLen = TimestampString(sampleTimestamp, tsBuf);
 
+    v8::HandleScope sampleScope(isolate);
     auto jsTrace = Nan::New<v8::Object>();
 
     Nan::Set(jsTrace, Nan::New<v8::String>("timestamp").ToLocalChecked(),
              Nan::New<v8::String>(tsBuf, tsLen).ToLocalChecked());
     Nan::Set(jsTrace, Nan::New<v8::String>("stacktrace").ToLocalChecked(),
-             stackTraceLines);
+             stacks.Get(profile->GetSample(i)));
 
 #if PROFILER_DEBUG_EXPORT
     char tpBuf[32];
@@ -881,17 +857,30 @@ NAN_METHOD(CollectProfilingData) {
                profiling->profilerSeq);
 
   profiling->activationDepth = 0;
+  const int32_t finishedIntervalMicros =
+      profiling->activeSamplingIntervalMicros;
+  const bool intervalChanged =
+      finishedIntervalMicros != profiling->samplingIntervalMicros;
+  int64_t profilerStopDuration = 0;
+  auto stopPreviousProfile = [&]() {
+    const int64_t beforeStop = HrTime();
+    auto *profile = profiling->profiler->StopProfiling(
+        Nan::New(prevTitle).ToLocalChecked());
+    profilerStopDuration = HrTime() - beforeStop;
+    return profile;
+  };
+  // Normally the recordings overlap. V8 requires all recordings to stop
+  // before SetSamplingInterval can change the rate.
+  auto *profile = intervalChanged ? stopPreviousProfile() : nullptr;
   int64_t newStartTime = HrTime();
   int64_t newWallStart = MicroSecondsSinceEpoch() * 1000L;
 
-  V8StartProfiling(profiling->profiler, nextTitle);
-  int64_t profilerStopBegin = HrTime();
-  int64_t profilerStartDuration = profilerStopBegin - newStartTime;
-
-  v8::CpuProfile *profile =
-      profiling->profiler->StopProfiling(Nan::New(prevTitle).ToLocalChecked());
-  int64_t profilerStopEnd = HrTime();
-  int64_t profilerStopDuration = profilerStopEnd - profilerStopBegin;
+  V8StartProfiling(profiling, nextTitle);
+  const int64_t profilerStartDuration = HrTime() - newStartTime;
+  if (!intervalChanged) {
+    profile = stopPreviousProfile();
+  }
+  const int64_t processingStart = HrTime();
 
   if (!profile) {
     // profile with this title might've already be ended using a previous stop
@@ -904,8 +893,9 @@ NAN_METHOD(CollectProfilingData) {
   auto jsProfilingData = Nan::New<v8::Object>();
   info.GetReturnValue().Set(jsProfilingData);
 
-  ProfilingBuildStacktraces(profiling, profile, jsProfilingData);
-  int64_t profilerProcessingStepDuration = HrTime() - profilerStopEnd;
+  ProfilingBuildStacktraces(profiling, profile, finishedIntervalMicros,
+                            jsProfilingData);
+  int64_t profilerProcessingStepDuration = HrTime() - processingStart;
 
   Nan::Set(jsProfilingData, Nan::New("profilerStartDuration").ToLocalChecked(),
            Nan::New<v8::Number>((double)profilerStartDuration));
@@ -956,7 +946,9 @@ NAN_METHOD(StopProfiling) {
   auto jsProfilingData = Nan::New<v8::Object>();
   info.GetReturnValue().Set(jsProfilingData);
 
-  ProfilingBuildStacktraces(profiling, profile, jsProfilingData);
+  ProfilingBuildStacktraces(profiling, profile,
+                            profiling->activeSamplingIntervalMicros,
+                            jsProfilingData);
   ProfilingRecordDebugInfo(profiling, jsProfilingData);
   ProfilingReset(profiling);
   profile->Delete();
@@ -984,18 +976,6 @@ void ProfilingEnterContext(Profiling *profiling, int32_t contextHash,
                            int64_t timestamp,
                            const v8::String::Utf8Value &traceId,
                            const v8::String::Utf8Value &spanId) {
-
-  if (!profiling->running) {
-    return;
-  }
-
-  if (profiling->onlyFilteredStacktraces) {
-    uint64_t traceIdHash = XXH3_64bits(*traceId, traceId.length());
-    if (kh_get(TraceIdFilter, profiling->traceIdFilter, traceIdHash) ==
-        kh_end(profiling->traceIdFilter)) {
-      return;
-    }
-  }
 
   khiter_t it =
       kh_get(ActivationStack, profiling->spanActivations, contextHash);
@@ -1085,8 +1065,22 @@ NAN_METHOD(EnterContext) {
 
   int64_t timestamp = HrTime();
 
+  TraceIdSet::Id filterId;
+  bool hasFilterId = false;
   for (size_t i = 0; i < globals.profilers.size(); i++) {
     Profiling *profiling = globals.profilers[i];
+    if (!profiling->running) continue;
+    if (profiling->onlyFilteredStacktraces) {
+      if (TraceIdSet::IsEmpty(profiling->traceIdFilter)) continue;
+      if (!hasFilterId) {
+        hasFilterId =
+            TraceIdSet::ParseId(*traceId, traceId.length(), &filterId);
+      }
+      if (!hasFilterId ||
+          !TraceIdSet::Contains(profiling->traceIdFilter, filterId.bytes)) {
+        continue;
+      }
+    }
     ProfilingEnterContext(profiling, hash, timestamp, traceId, spanId);
   }
 }
@@ -1116,6 +1110,8 @@ void Initialize(v8::Local<v8::Object> target) {
     Nan::GetFunction(Nan::New<v8::FunctionTemplate>(GetOrCreateCpuProfiler))
       .ToLocalChecked());
 
+  Nan::SetMethod(profilingModule, "getSamplingIntervalMicroseconds",
+                 GetSamplingInterval);
   Nan::Set(profilingModule, Nan::New("startCpuProfiler").ToLocalChecked(),
            Nan::GetFunction(Nan::New<v8::FunctionTemplate>(StartCpuProfiler))
                .ToLocalChecked());

@@ -34,9 +34,13 @@ import {
   ViewOptions,
 } from '@opentelemetry/sdk-metrics';
 import { OTLPMetricExporter as OTLPHttpProtoMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
-import { AggregationTemporalityPreference } from '@opentelemetry/exporter-metrics-otlp-http';
-import type * as grpc from '@grpc/grpc-js';
-import type * as OtlpGrpc from '@opentelemetry/exporter-metrics-otlp-grpc';
+import {
+  AggregationTemporalityPreference,
+  OTLPMetricExporterBase,
+  DeltaTemporalitySelector,
+  LowMemoryTemporalitySelector,
+  CumulativeTemporalitySelector,
+} from '@opentelemetry/exporter-metrics-otlp-http';
 import type { MetricsOptions, StartMetricsOptions } from './types';
 import { recordEffectiveState } from '../opamp/effective-state';
 
@@ -44,8 +48,8 @@ import {
   defaultServiceName,
   ensureResourcePath,
   findAttribute,
-  readFileContent,
   resolveOtlpExporterUrl,
+  getOtlpHttpProtocol,
 } from '../utils';
 import { enableDebugMetrics, getDebugMetricsViews } from './debug_metrics';
 import * as util from 'util';
@@ -58,19 +62,24 @@ import {
   getEnvValueByPrecedence,
 } from '../utils';
 import {
+  hasDeclarativeConfig,
   getConfigMeterProvider,
   getConfigBoolean,
   getConfigNumber,
   getNonEmptyConfigVar,
   configGetResource,
 } from '../configuration';
+import type {
+  AggregationConfigModel as ConfigAggregation,
+  PushMetricExporterConfigModel as ConfigPushMetricExporter,
+  ViewConfigModel as ConfigView,
+  IncludeExcludeConfigModel as ConfigViewAttribIncludeExclude,
+} from '@opentelemetry/sdk-config';
+import { attributeFilter } from '../configuration/convert';
 import {
-  Aggregation as ConfigAggregation,
-  PushMetricExporter as ConfigPushMetricExporter,
-  View as ConfigView,
-  IncludeExclude as ConfigViewAttribIncludeExclude,
-} from '../configuration/schema';
-import { toCompression } from '../configuration/convert';
+  configuredHttpExportDelegate,
+  metricTransport,
+} from '../configuration/otlp';
 
 export type { MetricsOptions, StartMetricsOptions };
 
@@ -148,20 +157,10 @@ function areValidExporterTypes(types: string[]): boolean {
 }
 
 export function createOtlpExporter(options: MetricsOptions) {
-  let protocol = getEnvValueByPrecedence([
-    'OTEL_EXPORTER_OTLP_METRICS_PROTOCOL',
-    'OTEL_EXPORTER_OTLP_PROTOCOL',
-  ]);
-
+  getOtlpHttpProtocol('METRICS');
   let endpoint = options.endpoint;
 
   if (options.realm) {
-    if (protocol !== undefined && protocol !== 'http/protobuf') {
-      diag.warn(
-        `OTLP metric exporter: defaulting protocol to 'http/protobuf' instead of '${protocol}' due to realm being defined.`
-      );
-    }
-
     const envEndpoint = getEnvValueByPrecedence([
       'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
       'OTEL_EXPORTER_OTLP_ENDPOINT',
@@ -169,7 +168,6 @@ export function createOtlpExporter(options: MetricsOptions) {
 
     if (endpoint === undefined && envEndpoint === undefined) {
       endpoint = `https://ingest.${options.realm}.observability.splunkcloud.com/v2/datapoint/otlp`;
-      protocol = 'http/protobuf';
     } else {
       diag.warn(
         'OTLP metric exporter factory: Realm value ignored (full endpoint URL has been specified).'
@@ -177,49 +175,26 @@ export function createOtlpExporter(options: MetricsOptions) {
     }
   }
 
-  protocol = protocol ?? 'http/protobuf';
-
   // Record the final metrics endpoint the exporter will actually use for OpAMP
   // effective-config reporting. See the note in the traces exporter factory.
   recordEffectiveState({
     metricsEndpoint: resolveOtlpExporterUrl({
       endpoint,
-      protocol,
       signalEndpointKey: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
       resourcePath: '/v1/metrics',
     }),
   });
 
-  switch (protocol) {
-    case 'grpc': {
-      const grpcModule: typeof grpc = require('@grpc/grpc-js');
-      const otlpGrpc: typeof OtlpGrpc = require('@opentelemetry/exporter-metrics-otlp-grpc');
-      const metadata = new grpcModule.Metadata();
-      if (options.accessToken) {
-        metadata.set('X-SF-TOKEN', options.accessToken);
+  const headers = options.accessToken
+    ? {
+        'X-SF-TOKEN': options.accessToken,
       }
-      return new otlpGrpc.OTLPMetricExporter({
-        url: endpoint,
-        metadata,
-      });
-    }
-    case 'http/protobuf': {
-      const headers = options.accessToken
-        ? {
-            'X-SF-TOKEN': options.accessToken,
-          }
-        : undefined;
-      const url = ensureResourcePath(endpoint, '/v1/metrics');
-      return new OTLPHttpProtoMetricExporter({
-        url,
-        headers,
-      });
-    }
-    default:
-      throw new Error(
-        `Metrics: expected OTLP protocol to be either grpc or http/protobuf, got ${protocol}.`
-      );
-  }
+    : undefined;
+  const url = ensureResourcePath(endpoint, '/v1/metrics');
+  return new OTLPHttpProtoMetricExporter({
+    url,
+    headers,
+  });
 }
 
 function createExporters(options: MetricsOptions) {
@@ -251,85 +226,56 @@ function createExporters(options: MetricsOptions) {
 
 function toAggregationTemporalityPreference(
   preference: 'cumulative' | 'delta' | 'low_memory' | null | undefined
-): AggregationTemporalityPreference | undefined {
+): AggregationTemporalityPreference {
   if (preference === 'cumulative')
     return AggregationTemporalityPreference.CUMULATIVE;
   if (preference === 'delta') return AggregationTemporalityPreference.DELTA;
   if (preference === 'low_memory')
     return AggregationTemporalityPreference.LOWMEMORY;
 
-  return undefined;
+  return AggregationTemporalityPreference.CUMULATIVE;
 }
 
 function toMetricExporter(
-  configExporter: ConfigPushMetricExporter
-): PushMetricExporter | undefined {
-  if (configExporter.otlp_http !== undefined) {
-    const otlpHttp = configExporter.otlp_http;
-    const configHeaders = otlpHttp.headers || [];
-    const headers: Record<string, string> = {};
-
-    for (const header of configHeaders) {
-      if (header.value !== null) {
-        headers[header.name] = header.value;
-      }
-    }
-
-    const url = ensureResourcePath(otlpHttp.endpoint, '/v1/metrics');
-    return new OTLPHttpProtoMetricExporter({
-      url,
-      headers,
-      timeoutMillis: otlpHttp.timeout ?? undefined,
-      compression: toCompression(otlpHttp.compression),
-      httpAgentOptions: {
-        ca: readFileContent(otlpHttp.tls?.ca_file),
-        cert: readFileContent(otlpHttp.tls?.cert_file),
-        key: readFileContent(otlpHttp.tls?.key_file),
-      },
-      temporalityPreference: toAggregationTemporalityPreference(
-        otlpHttp.temporality_preference
-      ),
+  config: ConfigPushMetricExporter
+): PushMetricExporter {
+  const options = config.otlp_http ?? config.console;
+  const temporalityPreference = toAggregationTemporalityPreference(
+    options?.temporality_preference
+  );
+  const aggregationSelector = (
+    instrument: InstrumentType
+  ): AggregationOption => ({
+    type:
+      instrument === InstrumentType.HISTOGRAM &&
+      options?.default_histogram_aggregation ===
+        'base2_exponential_bucket_histogram'
+        ? AggregationType.EXPONENTIAL_HISTOGRAM
+        : AggregationType.DEFAULT,
+  });
+  if (config.console !== undefined) {
+    return new ConsoleMetricExporter({
+      aggregationSelector,
+      temporalitySelector:
+        temporalityPreference === AggregationTemporalityPreference.DELTA
+          ? DeltaTemporalitySelector
+          : temporalityPreference === AggregationTemporalityPreference.LOWMEMORY
+            ? LowMemoryTemporalitySelector
+            : CumulativeTemporalitySelector,
     });
-  } else if (configExporter.otlp_grpc !== undefined) {
-    const grpcModule: typeof grpc = require('@grpc/grpc-js');
-    const otlpGrpc: typeof OtlpGrpc = require('@opentelemetry/exporter-metrics-otlp-grpc');
-
-    const cfgGrpc = configExporter.otlp_grpc;
-
-    const metadata = new grpcModule.Metadata();
-
-    for (const header of cfgGrpc.headers || []) {
-      if (header.value !== null) {
-        metadata.set(header.name, header.value);
-      }
-    }
-
-    const credentials =
-      cfgGrpc.tls === undefined
-        ? undefined
-        : grpcModule.credentials.createSsl(
-            readFileContent(cfgGrpc.tls?.cert_file),
-            readFileContent(cfgGrpc.tls?.key_file),
-            readFileContent(cfgGrpc.tls?.ca_file)
-          );
-
-    return new otlpGrpc.OTLPMetricExporter({
-      url: cfgGrpc.endpoint ?? undefined,
-      metadata,
-      timeoutMillis: cfgGrpc.timeout ?? undefined,
-      compression: toCompression(cfgGrpc.compression),
-      credentials,
-      temporalityPreference: toAggregationTemporalityPreference(
-        cfgGrpc.temporality_preference
-      ),
-    });
-  } else if (configExporter.console !== undefined) {
-    return new ConsoleMetricExporter();
-  } else if (configExporter['otlp_file/development'] !== undefined) {
-    diag.warn('metric exporter "otlp_file/development" is not supported');
   }
-
-  return undefined;
+  if (config.otlp_http !== undefined) {
+    return new OTLPMetricExporterBase(
+      configuredHttpExportDelegate(config.otlp_http, metricTransport),
+      {
+        temporalityPreference,
+        aggregationPreference: aggregationSelector,
+      }
+    );
+  }
+  throw new Error(
+    `Unsupported configured metric exporter: ${Object.keys(config)[0]}. Use otlp_http or console.`
+  );
 }
 
 function toViewAggregationOption(
@@ -348,17 +294,20 @@ function toViewAggregationOption(
   } else if (aggregation.last_value !== undefined) {
     return { type: AggregationType.LAST_VALUE };
   } else if (aggregation.explicit_bucket_histogram !== undefined) {
-    const hist = aggregation.explicit_bucket_histogram;
+    const hist = aggregation.explicit_bucket_histogram ?? {};
 
     return {
       type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
       options: {
         recordMinMax: hist.record_min_max ?? undefined,
-        boundaries: hist.boundaries || [],
+        boundaries: hist.boundaries ?? [
+          0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500,
+          10000,
+        ],
       },
     };
   } else if (aggregation.base2_exponential_bucket_histogram !== undefined) {
-    const hist = aggregation.base2_exponential_bucket_histogram;
+    const hist = aggregation.base2_exponential_bucket_histogram ?? {};
 
     return {
       type: AggregationType.EXPONENTIAL_HISTOGRAM,
@@ -379,30 +328,12 @@ function toAttributesProcessor(
     return undefined;
   }
 
-  const included = includeExclude.included || [];
-  const excluded = includeExclude.excluded || [];
-  // TODO: Wildcard support
+  const include = attributeFilter(includeExclude);
   return {
-    process: (incoming: Attributes) => {
-      const newAttributes: Attributes = {};
-
-      for (const include of included) {
-        const value = incoming[include];
-        if (value !== undefined) {
-          newAttributes[include] = value;
-        }
-      }
-
-      for (const exclude of excluded) {
-        const value = incoming[exclude];
-
-        if (value !== undefined) {
-          delete newAttributes[exclude];
-        }
-      }
-
-      return newAttributes;
-    },
+    process: (incoming: Attributes) =>
+      Object.fromEntries(
+        Object.entries(incoming).filter(([name]) => include(name))
+      ),
   };
 }
 
@@ -461,6 +392,7 @@ export function defaultMetricReaderFactory(
   const cfgMeterProvider = getConfigMeterProvider();
 
   if (cfgMeterProvider === undefined) {
+    if (hasDeclarativeConfig()) return [];
     return createExporters(options).map((exporter) => {
       return new PeriodicExportingMetricReader({
         exportIntervalMillis: options.exportIntervalMillis,
@@ -476,22 +408,35 @@ export function defaultMetricReaderFactory(
   }
 
   for (const reader of cfgMeterProvider.readers) {
-    if (reader.pull !== undefined) {
-      diag.warn('pull metric reader not supported');
-    } else if (reader.periodic !== undefined) {
+    if (reader.periodic !== undefined) {
       const periodicReader = reader.periodic;
       const exporter = toMetricExporter(periodicReader.exporter);
 
-      if (exporter !== undefined) {
-        // TODO: Cardinality limits when OTel supports them.
-        readers.push(
-          new PeriodicExportingMetricReader({
-            exporter,
-            exportIntervalMillis: periodicReader.interval ?? undefined,
-            exportTimeoutMillis: periodicReader.timeout ?? undefined,
-          })
-        );
-      }
+      const limits = periodicReader.cardinality_limits;
+      readers.push(
+        new PeriodicExportingMetricReader({
+          exporter,
+          exportIntervalMillis: periodicReader.interval ?? undefined,
+          exportTimeoutMillis: periodicReader.timeout ?? undefined,
+          maxExportBatchSize:
+            periodicReader['max_export_batch_size/development'] ?? undefined,
+          cardinalityLimits: limits && {
+            default: limits.default ?? undefined,
+            counter: limits.counter ?? undefined,
+            gauge: limits.gauge ?? undefined,
+            histogram: limits.histogram ?? undefined,
+            upDownCounter: limits.up_down_counter ?? undefined,
+            observableCounter: limits.observable_counter ?? undefined,
+            observableGauge: limits.observable_gauge ?? undefined,
+            observableUpDownCounter:
+              limits.observable_up_down_counter ?? undefined,
+          },
+        })
+      );
+    } else {
+      throw new Error(
+        `Unsupported configured metric reader: ${Object.keys(reader)[0]}`
+      );
     }
   }
 
@@ -553,9 +498,10 @@ export function startMetrics(options: MetricsOptions) {
   metrics.setGlobalMeterProvider(provider);
 
   async function stopGlobalMetrics() {
-    metrics.disable();
-    if (provider !== undefined) {
+    if (metrics.getMeterProvider() === provider) metrics.disable();
+    try {
       await provider.forceFlush();
+    } finally {
       await provider.shutdown();
     }
   }
