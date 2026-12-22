@@ -67,9 +67,8 @@ import { getSdkTracerProvider, getSpanProcessors } from '../utils';
 
 function getHttpExporterParameters(exporter: SpanExporter) {
   assert.ok(exporter instanceof OTLPExporterBase);
-  const delegate = exporter['_delegate'];
   // The SDK does not expose the HTTP transport configuration on its exporter.
-  const httpDelegate = delegate as typeof delegate & {
+  const httpDelegate = exporter['_delegate'] as {
     _transport: {
       _transport: {
         _parameters: {

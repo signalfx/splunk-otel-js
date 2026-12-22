@@ -60,14 +60,29 @@ const CONFIG = {
   },
 };
 
+interface SignalMocks {
+  start: {
+    logging: Mock<typeof logging.startLogging>;
+    metrics: Mock<typeof metrics.startMetrics>;
+    profiling: Mock<typeof profiling.startProfiling>;
+    tracing: Mock<typeof tracing.startTracing>;
+  };
+  stop: {
+    logging: Mock<ReturnType<typeof logging.startLogging>['stop']>;
+    metrics: Mock<ReturnType<typeof metrics.startMetrics>['stop']>;
+    profiling: Mock<ReturnType<typeof profiling.startProfiling>['stop']>;
+    tracing: Mock<typeof tracing.stopTracing>;
+  };
+}
+
 function mockSignals() {
-  const stop = {
+  const stop: SignalMocks['stop'] = {
     logging: mock.fn(async () => {}),
     metrics: mock.fn(async () => {}),
     profiling: mock.fn(async () => {}),
     tracing: mock.method(tracing, 'stopTracing', async () => {}),
   };
-  const start = {
+  const start: SignalMocks['start'] = {
     logging: mock.method(logging, 'startLogging', () => ({
       stop: stop.logging,
     })),
@@ -83,8 +98,6 @@ function mockSignals() {
   };
   return { start, stop };
 }
-
-type SignalMocks = ReturnType<typeof mockSignals>;
 
 function assertCalled(
   mocks: SignalMocks['start' | 'stop'],

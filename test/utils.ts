@@ -24,7 +24,7 @@ import { callWithTimeout, TimeoutError } from '@opentelemetry/core';
 import * as assert from 'assert';
 import * as childProcess from 'child_process';
 import { EventEmitter, once } from 'node:events';
-import { mock } from 'node:test';
+import { mock, type Mock } from 'node:test';
 import * as util from 'util';
 import { Writable } from 'stream';
 import {
@@ -180,19 +180,23 @@ export function calledWithExactly(mocked: any, expected: any) {
   assert.ok(match, `Expected call with: ${JSON.stringify(expected)} not found`);
 }
 
-export function calledOnceWithMatch<Match extends object>(
-  mocked: any,
-  match: Match
+export function calledOnceWithMatch<
+  Options extends object,
+  Rest extends unknown[],
+>(
+  mocked: Mock<(options: Options, ...args: Rest) => unknown>,
+  expected: NoInfer<Partial<Options>>
 ) {
+  const calls = mocked.mock.calls;
   assert.strictEqual(
-    mocked.mock.calls.length,
+    calls.length,
     1,
     'calledOnceWithMatch can only be used with a single call'
   );
 
-  const callArgs = mocked.mock.calls[0].arguments[0];
-  for (const key in match) {
-    assert.deepEqual(callArgs[key], match[key], `key ${key} does not match`);
+  const [actual] = calls[0].arguments;
+  for (const key in expected) {
+    assert.deepEqual(actual[key], expected[key], `key ${key} does not match`);
   }
 }
 
