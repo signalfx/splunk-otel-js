@@ -330,44 +330,65 @@ function startSignals(options: Partial<Options>) {
   }
 }
 
+const pendingShutdowns = new Set<Promise<PromiseSettledResult<void>[]>>();
+
 export const stop = async () => {
-  const promises = [];
-
-  if (running.opamp) {
-    promises.push(running.opamp.stop());
-    running.opamp = null;
-  }
-
-  if (running.stopTracing) {
-    promises.push(running.stopTracing());
-    running.stopTracing = undefined;
-  }
-
-  if (running.logging) {
-    promises.push(running.logging.stop());
-    running.logging = null;
-  }
-
-  if (running.metrics) {
-    promises.push(running.metrics.stop());
-    running.metrics = null;
-  }
-
-  // An inactive snapshot profiler still owns a collection timer.
-  promises.push(stopSnapshotProfiling());
-
-  if (running.profilingController) {
-    promises.push(running.profilingController.stopAll());
-    running.profilingController = null;
-  }
-
-  if (running.secureapp) {
-    running.secureapp.stop();
-    running.secureapp = null;
-  }
-
-  running.unregisterConfigProvider?.();
+  const {
+    opamp,
+    stopTracing: stopRunningTracing,
+    logging,
+    metrics,
+    profilingController,
+    secureapp,
+    unregisterConfigProvider,
+  } = running;
+  running.opamp = null;
+  running.stopTracing = undefined;
+  running.logging = null;
+  running.metrics = null;
+  running.profilingController = null;
+  running.secureapp = null;
   running.unregisterConfigProvider = undefined;
 
-  return Promise.all(promises);
+  const shutdowns: (() => void | Promise<void>)[] = [];
+  if (opamp) shutdowns.push(() => opamp.stop());
+  if (stopRunningTracing) shutdowns.push(stopRunningTracing);
+  if (logging) shutdowns.push(() => logging.stop());
+  if (metrics) shutdowns.push(() => metrics.stop());
+
+  // An inactive snapshot profiler still owns a collection timer.
+  shutdowns.push(stopSnapshotProfiling);
+  if (profilingController) shutdowns.push(() => profilingController.stopAll());
+
+  // Keep the successful return value limited to the original asynchronous stops.
+  const signalCount = shutdowns.length;
+  if (secureapp) shutdowns.push(() => secureapp.stop());
+  if (unregisterConfigProvider) shutdowns.push(unregisterConfigProvider);
+
+  const previous = [...pendingShutdowns];
+  const current = Promise.allSettled(
+    shutdowns.map(async (shutdown) => shutdown())
+  );
+  pendingShutdowns.add(current);
+  try {
+    const [results, ...earlierResults] = await Promise.all([
+      current,
+      ...previous,
+    ]);
+    const failures: unknown[] = [];
+    for (const result of [...earlierResults.flat(), ...results]) {
+      if (result.status === 'rejected') failures.push(result.reason);
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(failures, 'Multiple telemetry shutdowns failed');
+    }
+
+    return results
+      .slice(0, signalCount)
+      .filter((result) => result.status === 'fulfilled')
+      .map((result) => result.value);
+  } finally {
+    pendingShutdowns.delete(current);
+  }
 };

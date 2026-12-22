@@ -23,6 +23,7 @@ import {
   mock,
   type Mock,
 } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import { diag, DiagLogLevel } from '@opentelemetry/api';
 import { emptyResource } from '@opentelemetry/resources';
@@ -210,6 +211,59 @@ describe('start', () => {
         endpoint: 'localhost:1111',
         serviceName: 'test',
       });
+    });
+  });
+
+  describe('shutdown', () => {
+    it('makes overlapping stop calls wait for the remaining signals after a failure', async () => {
+      const loggingFailure = new Error('logging shutdown failed');
+      let finishMetrics!: () => void;
+      const metricsShutdown = new Promise<void>((resolve) => {
+        finishMetrics = resolve;
+      });
+      signals.stop.logging.mock.mockImplementationOnce(async () => {
+        throw loggingFailure;
+      });
+      signals.stop.metrics.mock.mockImplementationOnce(() => metricsShutdown);
+      start({ tracing: false, logging: true, metrics: true });
+
+      const shutdowns = [stop(), stop()];
+      const results = Promise.allSettled(shutdowns);
+      const pending = Symbol();
+      try {
+        assert.equal(
+          await Promise.race([...shutdowns, setImmediate(pending)]),
+          pending
+        );
+      } finally {
+        finishMetrics();
+        await results;
+      }
+      for (const result of await results) {
+        assert.ok(result.status === 'rejected');
+        assert.equal(result.reason, loggingFailure);
+      }
+      assertCalled(signals.stop, ['logging', 'metrics']);
+    });
+
+    it('reports synchronous and asynchronous shutdown failures together', async () => {
+      const loggingFailure = new Error('logging shutdown failed');
+      const metricsFailure = new Error('metrics shutdown failed');
+      signals.stop.logging.mock.mockImplementationOnce(() => {
+        throw loggingFailure;
+      });
+      signals.stop.metrics.mock.mockImplementationOnce(async () => {
+        throw metricsFailure;
+      });
+      start({ tracing: false, logging: true, metrics: true });
+
+      await assert.rejects(stop(), (error) => {
+        assert.ok(error instanceof AggregateError);
+        assert.deepEqual(error.errors, [loggingFailure, metricsFailure]);
+        return true;
+      });
+      await stop();
+      assertCalled(signals.stop, ['logging', 'metrics']);
     });
   });
 
