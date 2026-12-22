@@ -7,7 +7,9 @@
     "incremental": false,
     "declaration": false,
     "declarationMap": false,
-    "noCheck": true
+    "noCheck": true,
+    "target": "es2022",
+    "useDefineForClassFields": false
   },
   "include": [
     "src/**/*",
