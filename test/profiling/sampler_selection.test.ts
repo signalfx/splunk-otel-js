@@ -315,9 +315,7 @@ for (const platform of ['win32', 'darwin', 'linux']) {
         const result = spawnSync(
           process.execPath,
           [
-            '--require',
-            require.resolve('ts-node/register/transpile-only'),
-            join(__dirname, 'fixtures/automatic_sampling_fallback.ts'),
+            join(__dirname, 'fixtures/automatic_sampling_fallback.js'),
             platform,
           ],
           { encoding: 'utf8', timeout: 20_000, env: { ...process.env } }

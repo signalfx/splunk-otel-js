@@ -750,11 +750,7 @@ describe(
     it('works without createHook and exits with an active sampler', () => {
       const output = execFileSync(
         process.execPath,
-        [
-          '--require',
-          require.resolve('ts-node/register/transpile-only'),
-          join(__dirname, 'fixtures/context_sampling_exit.ts'),
-        ],
+        [join(__dirname, 'fixtures/context_sampling_exit.js')],
         {
           encoding: 'utf8',
           timeout: 20_000,
@@ -767,12 +763,7 @@ describe(
     it('samples safely during allocation, GC, and modified built-in prototypes', () => {
       const output = execFileSync(
         process.execPath,
-        [
-          '--expose-gc',
-          '--require',
-          require.resolve('ts-node/register/transpile-only'),
-          join(__dirname, 'fixtures/context_sampling_safety.ts'),
-        ],
+        ['--expose-gc', join(__dirname, 'fixtures/context_sampling_safety.js')],
         {
           encoding: 'utf8',
           timeout: 20_000,
@@ -794,9 +785,7 @@ describe(
           process.execPath,
           [
             '--no-async-context-frame',
-            '--require',
-            require.resolve('ts-node/register/transpile-only'),
-            join(__dirname, 'fixtures/context_sampling_safety.ts'),
+            join(__dirname, 'fixtures/context_sampling_safety.js'),
             '--expect-unsupported',
           ],
           {

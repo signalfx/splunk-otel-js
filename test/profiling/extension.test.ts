@@ -16,6 +16,7 @@
 
 import { ROOT_CONTEXT } from '@opentelemetry/api';
 import { strict as assert } from 'assert';
+import { basename } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   AllocationSample,
@@ -389,7 +390,7 @@ describe('profiling native extension', () => {
     const parentNode = treeMap[leaf.parentId];
     assert(parentNode.lineNumber > 0, 'parent line number can not be empty');
     assert(
-      parentNode.scriptName.endsWith('extension.test.ts'),
+      parentNode.scriptName.endsWith(basename(__filename)),
       'invalid parent node file name'
     );
     assert.deepEqual(parentNode.name, 'doAllocations');

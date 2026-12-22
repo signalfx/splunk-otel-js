@@ -46,8 +46,6 @@ it(
   { skip: !isSupported() },
   () => {
     execFileSync(process.execPath, [
-      '--require',
-      'ts-node/register/transpile-only',
       require.resolve('./fixtures/esm-client.mjs'),
     ]);
   }

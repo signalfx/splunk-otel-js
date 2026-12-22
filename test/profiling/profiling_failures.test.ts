@@ -95,9 +95,7 @@ for (const mode of ['signal', 'v8_interrupt']) {
         process.execPath,
         [
           '--no-async-context-frame',
-          '--require',
-          require.resolve('ts-node/register/transpile-only'),
-          require.resolve('./fixtures/unsupported_async_context_frame.ts'),
+          require.resolve('./fixtures/unsupported_async_context_frame'),
         ],
         {
           encoding: 'utf8',

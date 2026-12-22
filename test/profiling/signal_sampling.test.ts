@@ -205,13 +205,7 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
   function runFixture(name: string, flags: string[] = [], args: string[] = []) {
     return execFileSync(
       process.execPath,
-      [
-        ...flags,
-        '--require',
-        require.resolve('ts-node/register/transpile-only'),
-        join(__dirname, 'fixtures', name),
-        ...args,
-      ],
+      [...flags, join(__dirname, 'fixtures', name), ...args],
       {
         encoding: 'utf8',
         timeout: 20_000,
@@ -788,13 +782,13 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
 
   it('sizes buffers for delayed collection and a faster peer joining mid-window', () => {
     // Reservations include all named handles, so start with an empty registry.
-    runFixture('signal_sampling_capacity.ts');
+    runFixture('signal_sampling_capacity.js');
   });
 
   it('keeps continuous stacks after the context buffer fills with the inspector active', (t) => {
     const addon = buildSignalTestAddon(t);
     if (!addon) return;
-    runFixture('signal_sampling_inspector.ts', [], [addon]);
+    runFixture('signal_sampling_inspector.js', [], [addon]);
   });
 
   it('collects and stops concurrent profilers with different intervals independently', (t) => {
@@ -877,7 +871,7 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
   });
 
   it('works without createHook and cleans up an active sampler at process exit', () => {
-    const output = runFixture('signal_sampling_exit.ts');
+    const output = runFixture('signal_sampling_exit.js');
     assert.match(output, /signal sampling completed without hooks/);
   });
 
@@ -885,14 +879,14 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     if (process.platform === 'darwin') {
       const addon = buildSignalTestAddon(t);
       if (!addon) return;
-      runFixture('signal_sampling_handler.ts', [], [addon]);
+      runFixture('signal_sampling_handler.js', [], [addon]);
     } else {
-      runFixture('signal_sampling_handler.ts');
+      runFixture('signal_sampling_handler.js');
     }
   });
 
   it('forwards profiler signals on threads created before and after addon loading', () => {
-    const output = runFixture('signal_sampling_existing_threads.ts');
+    const output = runFixture('signal_sampling_existing_threads.js');
     assert.match(
       output,
       /signal sampling forwarded profiler signals across existing and new threads/
@@ -900,17 +894,17 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
   });
 
   it('survives repeated GC and ignores modified JavaScript lookup methods', () => {
-    const output = runFixture('signal_sampling_safety.ts', ['--expose-gc']);
+    const output = runFixture('signal_sampling_safety.js', ['--expose-gc']);
     assert.match(output, /signal sampling safety checks completed/);
   });
 
   it('retains captured labels after the owning context is garbage collected', () => {
-    const output = runFixture('signal_sampling_weak_owner.ts', ['--expose-gc']);
+    const output = runFixture('signal_sampling_weak_owner.js', ['--expose-gc']);
     assert.match(output, /captured labels survived context collection/);
   });
 
   it('reuses a slot past 32,767 registrations while a saved frame keeps its own slot', () => {
-    runFixture('signal_token_lifetime.ts', ['--expose-gc']);
+    runFixture('signal_token_lifetime.js', ['--expose-gc']);
   });
 
   it(
@@ -922,7 +916,7 @@ describe('signal sampling profiling backend', { skip: !supported }, () => {
     },
     () => {
       const output = runFixture(
-        'signal_sampling_safety.ts',
+        'signal_sampling_safety.js',
         ['--no-async-context-frame'],
         ['--expect-unsupported']
       );

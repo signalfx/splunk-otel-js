@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "./build/test-runtime",
+    "composite": false,
+    "incremental": false,
+    "declaration": false,
+    "declarationMap": false,
+    "noCheck": true
+  },
+  "include": [
+    "src/**/*",
+    "test/**/*.ts",
+    "test/**/fixtures/**/*.mjs",
+    "packages/*/src/**/*",
+    "packages/*/test/**/*.ts"
+  ],
+  "exclude": ["node_modules", "test/examples", "test/cloudfoundry"]
+}
