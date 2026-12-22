@@ -47,7 +47,7 @@ describe('YAML environment variable substitution', () => {
         '      - 1.2.3',
       ].join('\n')
     );
-    assert.deepEqual(result.distribution.example, {
+    assert.deepEqual(result.distribution?.example, {
       '${TEST_YAML_EMPTY}': [
         -42,
         '1.2.3',
@@ -90,7 +90,7 @@ describe('YAML environment variable substitution', () => {
 
     assert.deepStrictEqual(
       config.distribution?.splunk?.instrumentations?.['http']
-        .trace_response_header_enabled,
+        ?.trace_response_header_enabled,
       true
     );
 

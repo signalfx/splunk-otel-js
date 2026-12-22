@@ -41,10 +41,12 @@ import { beforeEach, describe, it } from 'node:test';
 import { loadAndSetExampleConfig, parseConfigYaml } from './utils';
 import { startTracing } from '../../src/tracing';
 import * as otel from '@opentelemetry/api';
+import { OTLPExporterBase } from '@opentelemetry/otlp-exporter-base';
 import { SplunkBatchSpanProcessor } from '../../src/tracing/SplunkBatchSpanProcessor';
 import { SplunkSimpleSpanProcessor } from '../../src/tracing/SplunkSimpleSpanProcessor';
 import {
   type Sampler,
+  type SpanExporter,
   SamplingDecision,
   RandomIdGenerator,
   AlwaysOffSampler,
@@ -54,11 +56,33 @@ import {
   TraceIdRatioBasedSampler,
 } from '@opentelemetry/sdk-trace';
 import {
+  CompositePropagator,
   W3CBaggagePropagator,
   W3CTraceContextPropagator,
 } from '@opentelemetry/core';
 import { B3Propagator } from '@opentelemetry/propagator-b3';
 import { AWSXRayPropagator } from '@opentelemetry/propagator-aws-xray';
+import { getTracerSampler } from '../tracing/common';
+import { getSdkTracerProvider, getSpanProcessors } from '../utils';
+
+function getHttpExporterParameters(exporter: SpanExporter) {
+  assert.ok(exporter instanceof OTLPExporterBase);
+  const delegate = exporter['_delegate'];
+  // The SDK does not expose the HTTP transport configuration on its exporter.
+  const httpDelegate = delegate as typeof delegate & {
+    _transport: {
+      _transport: {
+        _parameters: {
+          timeoutMillis: number;
+          url: string;
+          compression: string;
+          headers(): Promise<Record<string, string>>;
+        };
+      };
+    };
+  };
+  return httpDelegate._transport._transport._parameters;
+}
 
 describe('tracing via config file', () => {
   beforeEach(() => {
@@ -160,8 +184,9 @@ tracer_provider:
       attributePerLinkCountLimit: 154,
     });
 
-    const propagators =
-      tracingOptions.propagatorFactory(tracingOptions)['_propagators'];
+    const propagator = tracingOptions.propagatorFactory(tracingOptions);
+    assert.ok(propagator instanceof CompositePropagator);
+    const propagators = propagator['_propagators'];
 
     assert.deepStrictEqual(propagators.length, 5);
 
@@ -206,8 +231,8 @@ tracer_provider:
 
     startTracing(tracingOptions);
 
-    const provider = otel.trace.getTracerProvider()['_delegate'];
-    const providerConfig = provider['_tracerOptions'];
+    const provider = otel.trace.getTracerProvider();
+    const providerConfig = getSdkTracerProvider(provider)['_tracerOptions'];
 
     assert.deepStrictEqual(providerConfig['spanLimits'], {
       attributeValueLengthLimit: 2500,
@@ -218,7 +243,7 @@ tracer_provider:
       attributePerLinkCountLimit: 154,
     });
 
-    const spanProcessors = providerConfig['spanProcessor']['_spanProcessors'];
+    const spanProcessors = getSpanProcessors(provider);
 
     assert.deepStrictEqual(spanProcessors.length, 3);
 
@@ -231,10 +256,7 @@ tracer_provider:
       assert.deepStrictEqual(p1['_scheduledDelayMillis'], 4000);
       assert.deepStrictEqual(p1['_exportTimeoutMillis'], 32000);
 
-      const exporter = p1['_exporter'];
-
-      const exporterParams =
-        exporter['_delegate']['_transport']['_transport']['_parameters'];
+      const exporterParams = getHttpExporterParameters(p1['_exporter']);
 
       assert.deepStrictEqual(exporterParams['timeoutMillis'], 11000);
       assert.deepStrictEqual(exporterParams['compression'], 'gzip');
@@ -255,10 +277,7 @@ tracer_provider:
       assert.deepStrictEqual(p2['_scheduledDelayMillis'], 5000);
       assert.deepStrictEqual(p2['_exportTimeoutMillis'], 30000);
 
-      const exporter = p2['_exporter'];
-
-      const transport =
-        exporter['_delegate']['_transport']['_transport']['_parameters'];
+      const transport = getHttpExporterParameters(p2['_exporter']);
       assert.deepStrictEqual(transport.timeoutMillis, 12000);
       assert.deepStrictEqual(transport.url, 'http://localhost:4320/v1/traces');
       assert.deepStrictEqual(transport.compression, 'gzip');
@@ -276,7 +295,7 @@ tracer_provider:
 
     const tracer = otel.trace.getTracer('test-tracer');
 
-    const sampler = tracer['_sampler'];
+    const sampler = getTracerSampler(tracer);
     assert.ok(sampler instanceof ParentBasedSampler);
 
     assert.ok(sampler['_root'] instanceof TraceIdRatioBasedSampler);

@@ -33,6 +33,7 @@ import {
   describe,
   it,
   mock,
+  type Mock,
 } from 'node:test';
 import { satisfies } from 'semver';
 import * as tracing from '../src/tracing';
@@ -42,12 +43,12 @@ import { withConfigFile } from './configuration/utils';
 import { cleanEnvironment } from './utils';
 
 describe('instrumentation', () => {
-  let startTracingMock;
+  let startTracingMock: Mock<typeof tracing.startTracing>;
 
   beforeEach(() => {
     delete require.cache[require.resolve('../src/instrument')];
     cleanEnvironment();
-    startTracingMock = mock.method(tracing, 'startTracing', () => {});
+    startTracingMock = mock.method(tracing, 'startTracing', () => true);
   });
 
   afterEach(async () => {

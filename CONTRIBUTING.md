@@ -67,7 +67,8 @@ To send us a pull request, please:
 1. Modify the source; please ensure a single change per PR. If you also
    reformat all the code, it will be hard for us to focus on your change.
 1. Ensure local tests pass and add new tests related to the contribution.
-   `npm test` compiles the tests and their fixtures before running them in Node.js.
+   `npm test` type-checks and compiles the tests and their fixtures before
+   running them in Node.js.
    Use `npm test -- path/to/example.test.ts` to select a test file. The test
    process has a 10-minute deadline. Set `TEST_RUNNER_TIMEOUT_MS` to override
    it in milliseconds.

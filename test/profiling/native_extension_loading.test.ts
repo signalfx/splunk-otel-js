@@ -16,14 +16,13 @@
 
 import { strict as assert } from 'assert';
 import { diag, DiagLogLevel } from '@opentelemetry/api';
-import { it, mock } from 'node:test';
+import { it } from 'node:test';
 
 import { loadExtension } from '../../src/profiling';
+import { createMockDiagLogger } from '../utils';
 
 it('logs an error when the profiling native extension is unavailable', () => {
-  const logger = {
-    error: mock.fn(),
-  };
+  const logger = createMockDiagLogger();
   diag.setLogger(logger, DiagLogLevel.ERROR);
 
   const nativeExtensionPath = require.resolve('../../src/native_ext');

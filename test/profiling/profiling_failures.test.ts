@@ -43,6 +43,7 @@ const hasInterruptSampler = Number(process.versions.node.split('.')[0]) >= 24;
 let errors: unknown[][];
 
 beforeEach((t) => {
+  assert.ok('mock' in t);
   cleanEnvironment();
   process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER = hasInterruptSampler
     ? 'v8_interrupt'
@@ -237,6 +238,7 @@ it('preserves application callback errors when span ID extraction or diagnostic 
     new SpanActivationRecordingContextManager(noopExtension()),
     new V8InterruptProfilingContextManager({
       ...noopExtension(),
+      getSampleCount: () => undefined,
       setContextStorage() {},
     }),
   ]) {

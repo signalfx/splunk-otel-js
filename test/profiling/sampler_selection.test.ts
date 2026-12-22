@@ -67,6 +67,7 @@ describe('profiling context sampler selection', () => {
   }
 
   beforeEach((t) => {
+    assert.ok('mock' in t);
     errors = [];
     t.mock.method(diag, 'error', (...args: unknown[]) =>
       errors.push(args.join(' '))

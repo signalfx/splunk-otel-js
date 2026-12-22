@@ -23,7 +23,7 @@ import * as tracing from '../src/tracing';
 import { strict as assert } from 'assert';
 import { describe, it } from 'node:test';
 
-const assertFunction = (api: typeof splunk, memberName: string) => {
+const assertFunction = <Api>(api: Api, memberName: keyof Api & string) => {
   assert.equal(
     typeof api[memberName],
     'function',

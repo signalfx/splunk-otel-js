@@ -16,18 +16,28 @@
 
 import { strict as assert } from 'assert';
 
-import { ProxyTracerProvider, trace } from '@opentelemetry/api';
+import { trace, type Tracer } from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { BatchSpanProcessor } from '@opentelemetry/sdk-trace';
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
-import { exporterHeaders, exporterUrl, getSpanProcessors } from '../utils';
+import {
+  exporterHeaders,
+  exporterUrl,
+  getSdkTracerProvider,
+  getSpanProcessors,
+} from '../utils';
+
+export function getTracerSampler(tracer: Tracer) {
+  assert.ok('_sampler' in tracer);
+  return tracer._sampler;
+}
 
 export async function assertTracingPipeline(
   exportURL: string,
   serviceName: string,
   accessToken?: string
 ) {
-  const provider = trace.getTracerProvider() as ProxyTracerProvider;
+  const provider = trace.getTracerProvider();
   const processors = getSpanProcessors(provider);
   const processor = processors[0];
   assert(processor instanceof BatchSpanProcessor);
@@ -35,7 +45,7 @@ export async function assertTracingPipeline(
   assert(exporter instanceof OTLPTraceExporter);
 
   assert.strictEqual(
-    provider.getDelegate()['_resource'].attributes[ATTR_SERVICE_NAME],
+    getSdkTracerProvider(provider)['_resource'].attributes[ATTR_SERVICE_NAME],
     serviceName
   );
   assert.strictEqual(exporterUrl(exporter), exportURL);

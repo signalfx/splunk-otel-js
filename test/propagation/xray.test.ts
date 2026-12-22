@@ -35,7 +35,7 @@ test('propagation: xray', () => {
   const tracer = trace.getTracer('test-tracer');
   const span = tracer.startSpan('main');
 
-  const carrier = {};
+  const carrier: Record<string, string | undefined> = {};
 
   context.with(trace.setSpan(context.active(), span), () => {
     propagation.inject(context.active(), carrier, defaultTextMapSetter);

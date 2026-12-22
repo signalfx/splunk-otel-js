@@ -41,6 +41,7 @@ for (const mode of ['signal', 'v8_interrupt', 'compatibility']) {
     let storage: AsyncLocalStorage<Buffer | undefined>;
     const extension = {
       ...noopExtension(),
+      getSampleCount: () => undefined,
       setContextStorage(value: object) {
         storage = value as typeof storage;
       },

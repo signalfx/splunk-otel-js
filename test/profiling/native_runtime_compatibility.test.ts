@@ -77,7 +77,9 @@ function samplerHarness(t: TestContext) {
       return Reflect.apply(originalLoad, this, [request, ...args]);
     }
   );
-  t.mock.method(require.extensions, '.node', () => {
+  const nativeLoader: Pick<NodeJS.RequireExtensions, '.node'> =
+    require.extensions;
+  t.mock.method(nativeLoader, '.node', () => {
     binaryLoads++;
     throw new Error(
       'A real native binary must never load under mocked V8 flags'
