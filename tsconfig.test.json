@@ -3,12 +3,8 @@
   "compilerOptions": {
     "rootDir": ".",
     "outDir": "./build/test-runtime",
-    "composite": false,
     "incremental": false,
-    "declaration": false,
-    "declarationMap": false,
-    "target": "es2022",
-    "useDefineForClassFields": false
+    "declaration": false
   },
   "include": [
     "src/**/*",

@@ -15,6 +15,7 @@
  */
 import { strict as assert } from 'assert';
 import nock = require('nock');
+import { createRequire } from 'node:module';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import {
   AggregationTemporality,
@@ -32,9 +33,19 @@ import {
   registerProvider,
 } from '../setup';
 
-const instrumentation = new ElasticsearchInstrumentation();
+class EarlyLoadingElasticsearchInstrumentation extends ElasticsearchInstrumentation {
+  override enable(): void {
+    super.enable();
+    require('@elastic/elasticsearch');
+  }
+}
+
+const instrumentation = new EarlyLoadingElasticsearchInstrumentation();
 registerProvider();
 import { Client } from '@elastic/elasticsearch';
+const { version: elasticsearchVersion } = createRequire(
+  require.resolve('@elastic/elasticsearch')
+)('./package.json') as { version: string };
 const esMockUrl = 'http://localhost:9200';
 const esNock = nock(esMockUrl);
 const client = new Client({ node: esMockUrl, maxRetries: 0 });
@@ -67,6 +78,9 @@ describe('elasticsearch instrumentation', () => {
   });
 
   it('records stable index and search spans without capturing documents', async () => {
+    instrumentation.setConfig({
+      moduleVersionAttributeName: 'elasticsearch.version',
+    });
     esNock.get('/the-simpsons/_search').reply(200, {});
     esNock.post('/the-simpsons/_doc').reply(200, {});
 
@@ -103,6 +117,7 @@ describe('elasticsearch instrumentation', () => {
         'network.peer.address': 'localhost',
         'network.peer.port': 9200,
         'db.response.status_code': '200',
+        'elasticsearch.version': elasticsearchVersion,
         'http.request.method': method,
         'url.full': esMockUrl + path,
       });

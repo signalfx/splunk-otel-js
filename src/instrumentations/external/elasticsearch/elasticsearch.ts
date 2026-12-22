@@ -54,7 +54,8 @@ export class ElasticsearchInstrumentation extends InstrumentationBase<Elasticsea
 
   declare private duration: Histogram;
   private readonly serverAttributes = new WeakMap<object, Attributes>();
-  private moduleVersion?: string;
+  // A module hook can set this while the base constructor enables instrumentation.
+  declare private moduleVersion?: string;
 
   constructor(config: ElasticsearchInstrumentationConfig = {}) {
     super(

@@ -5,9 +5,7 @@
     "allowJs": true,
     "allowUnreachableCode": false,
     "allowUnusedLabels": false,
-    "composite": true,
     "declaration": true,
-    "declarationMap": true,
     "forceConsistentCasingInFileNames": true,
     "module": "commonjs",
     "noEmitOnError": true,
@@ -17,17 +15,14 @@
     "pretty": true,
     "sourceMap": true,
     "strict": true,
-    "strictNullChecks": true,
-    "target": "es2017",
+    "target": "es2022",
+    "lib": ["ES2022"],
     "incremental": true,
     "skipLibCheck": true,
     "newLine": "LF",
-    "experimentalDecorators": true,
-    "emitDecoratorMetadata": true,
     "resolveJsonModule": true,
     "types": ["node"]
   },
   "include": ["src/**/*.ts", "src/**/*.js", "src/**/*.mjs"],
-  "exclude": ["node_modules"],
-  "references": []
+  "exclude": ["node_modules"]
 }
