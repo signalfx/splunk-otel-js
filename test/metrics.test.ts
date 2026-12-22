@@ -28,7 +28,7 @@ import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
 import { hrtime } from 'process';
 import { parseOptionsAndConfigureInstrumentations } from '../src/instrumentations';
 import { _setDefaultOptions, startMetrics } from '../src/metrics';
-import { cleanEnvironment, TestMetricReader } from './utils';
+import { cleanEnvironment, getMetricExporter, TestMetricReader } from './utils';
 import { strict as assert } from 'assert';
 import { describe, it, after, beforeEach } from 'node:test';
 
@@ -118,7 +118,7 @@ describe('metrics', () => {
 
       const readers = options.metricReaderFactory(options);
       assert(
-        readers[0]['_exporter'] instanceof OTLPMetricExporter,
+        getMetricExporter(readers[0]) instanceof OTLPMetricExporter,
         'Expected the default metric exporter to be OTLP over HTTP'
       );
       assert.deepEqual(options.debugMetricsEnabled, false);

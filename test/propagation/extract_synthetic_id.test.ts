@@ -34,7 +34,7 @@ test('propagation: extract synthetic run id', () => {
   };
   const newContext = propagation.extract(context.active(), incomingCarrier);
 
-  const outgoingCarrier = {};
+  const outgoingCarrier: Record<string, string | undefined> = {};
   propagation.inject(newContext, outgoingCarrier);
   assert.strictEqual(
     outgoingCarrier['baggage'],

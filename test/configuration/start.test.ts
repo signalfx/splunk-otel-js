@@ -57,6 +57,7 @@ describe('start with file configuration', () => {
       })),
       profiling: mock.method(profiling, 'startProfiling', () => ({
         started: true,
+        memoryStarted: false,
         stop: () => Promise.resolve(),
       })),
       tracing: mock.method(tracing, 'startTracing', () => true),

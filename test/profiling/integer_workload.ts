@@ -16,7 +16,10 @@
 
 const batchSize = 64 * 1024;
 // The minimum supported Node 22 release only exposes process-wide CPU time.
-const cpuUsage = process.threadCpuUsage ?? process.cpuUsage;
+const { threadCpuUsage } = process as NodeJS.Process & {
+  threadCpuUsage?: typeof process.cpuUsage;
+};
+const cpuUsage = threadCpuUsage ?? process.cpuUsage;
 
 function cpuMicroseconds() {
   const { user, system } = cpuUsage();

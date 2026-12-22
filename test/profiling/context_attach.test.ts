@@ -41,6 +41,7 @@ for (const mode of ['signal', 'v8_interrupt', 'compatibility']) {
     let storage: AsyncLocalStorage<Buffer | undefined>;
     const extension = {
       ...noopExtension(),
+      getSampleCount: () => undefined,
       setContextStorage(value: object) {
         storage = value as typeof storage;
       },
@@ -121,7 +122,7 @@ for (const mode of ['signal', 'v8_interrupt', 'compatibility']) {
       'restores the context and profiling label when a JavaScript using block exits',
       { skip: Number(process.versions.node.split('.')[0]) < 24 },
       () => {
-        // Exercise native using even though ts-node downlevels TypeScript tests.
+        // Exercise native using even though the test build downlevels it.
         const usingBlock = compileFunction(
           'using scope = context.attach(ctx); work(); return scope;',
           ['context', 'ctx', 'work']

@@ -26,8 +26,8 @@ import {
   exporter,
 } from '../setup';
 
-const configPath = './test/instrumentation/external/nocode/nocode.config.json';
-const absolutePathToUtils = path.resolve(__dirname, 'sample-utils.ts');
+const configPath = path.join(__dirname, 'nocode.config.json');
+const absolutePathToUtils = require.resolve('./sample-utils');
 process.env.NOCODE_CONFIG_PATH = configPath;
 
 const config = [

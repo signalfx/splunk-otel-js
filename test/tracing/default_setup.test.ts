@@ -16,7 +16,7 @@
 
 import { strict as assert } from 'assert';
 import { test } from 'node:test';
-import { assertTracingPipeline } from './common';
+import { assertTracingPipeline, getTracerSampler } from './common';
 
 import { parseOptionsAndConfigureInstrumentations } from '../../src/instrumentations';
 import { startTracing, stopTracing } from '../../src/tracing';
@@ -29,7 +29,9 @@ test('Tracing: set up with defaults', async () => {
   assertTracingPipeline('http://localhost:4318/v1/traces', '@splunk/otel');
 
   const provider = trace.getTracerProvider();
-  assert(provider.getTracer('test')['_sampler'] instanceof AlwaysOnSampler);
+  assert(
+    getTracerSampler(provider.getTracer('test')) instanceof AlwaysOnSampler
+  );
 
   await stopTracing();
 });

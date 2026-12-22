@@ -46,7 +46,14 @@ import {
 } from '@opentelemetry/sdk-trace';
 
 import { strict as assert } from 'assert';
-import { afterEach, beforeEach, describe, it, mock } from 'node:test';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+  mock,
+  type Mock,
+} from 'node:test';
 import * as instrumentations from '../src/instrumentations';
 import type { TracingOptions } from '../src/tracing';
 import {
@@ -62,15 +69,15 @@ import {
   setGlobalConfiguration,
 } from '../src/configuration';
 
-const assertVersion = (versionAttr) => {
-  assert.equal(typeof versionAttr, 'string');
+const assertVersion = (versionAttr: unknown) => {
+  assert.ok(typeof versionAttr === 'string');
   assert.ok(
     /[0-9]+\.[0-9]+\.[0-9]+/.test(versionAttr),
     `${versionAttr} is not a valid version`
   );
 };
-const assertContainerId = (containerIdAttr) => {
-  assert.equal(typeof containerIdAttr, 'string');
+const assertContainerId = (containerIdAttr: unknown) => {
+  assert.ok(typeof containerIdAttr === 'string');
   assert.ok(
     /^[abcdef0-9]+$/i.test(containerIdAttr),
     `${containerIdAttr} is not an hex string`
@@ -78,14 +85,12 @@ const assertContainerId = (containerIdAttr) => {
 };
 
 describe('options', () => {
-  let logger;
+  let logger: ReturnType<typeof utils.createMockDiagLogger>;
 
   beforeEach(utils.cleanEnvironment);
 
   beforeEach(() => {
-    logger = {
-      warn: mock.fn(),
-    };
+    logger = utils.createMockDiagLogger();
     api.diag.setLogger(logger, api.DiagLogLevel.ALL);
     // Setting logger logs stuff. Cleaning that up.
     logger.warn.mock.resetCalls();
@@ -96,7 +101,7 @@ describe('options', () => {
   });
 
   describe('defaults', () => {
-    let instrMock;
+    let instrMock: Mock<typeof instrumentations.getInstrumentations>;
     beforeEach(() => {
       // Mock the default `getInstrumentations` in case some instrumentations (e.g. http) are part of dev dependencies.
       instrMock = mock.method(
@@ -114,7 +119,7 @@ describe('options', () => {
       const options = _setDefaultOptions();
 
       const resAttrs =
-        options.tracerConfig.resource?.attributes || emptyResource();
+        options.tracerConfig.resource?.attributes ?? emptyResource().attributes;
 
       assertVersion(resAttrs['telemetry.distro.version']);
 

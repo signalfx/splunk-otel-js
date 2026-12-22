@@ -192,16 +192,10 @@ describe('MongoDB comment propagation configuration', () => {
           }
         }
       `;
-        execFileSync(
-          process.execPath,
-          [
-            '-r',
-            require.resolve('ts-node/register/transpile-only'),
-            '-e',
-            script,
-          ],
-          { timeout: 12000, stdio: 'pipe' }
-        );
+        execFileSync(process.execPath, ['-e', script], {
+          timeout: 12000,
+          stdio: 'pipe',
+        });
       }
     );
   }

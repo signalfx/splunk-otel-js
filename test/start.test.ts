@@ -15,7 +15,14 @@
  */
 
 import { strict as assert } from 'assert';
-import { afterEach, beforeEach, describe, it, mock } from 'node:test';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+  mock,
+  type Mock,
+} from 'node:test';
 
 import { diag, DiagLogLevel } from '@opentelemetry/api';
 import { emptyResource } from '@opentelemetry/resources';
@@ -24,107 +31,99 @@ import * as logging from '../src/logging';
 import * as metrics from '../src/metrics';
 import * as profiling from '../src/profiling';
 import * as tracing from '../src/tracing';
+import { defaultPropagatorFactory } from '../src/tracing/options';
 
 import * as utils from './utils';
 
-const CONFIG: Record<string, any> = {};
-
-const accessToken = 'accessToken';
-const endpoint = 'endpoint';
-const serviceName = 'serviceName';
-CONFIG.general = {
-  accessToken,
-  endpoint,
-  serviceName,
+const CONFIG = {
+  general: {
+    accessToken: 'accessToken',
+    endpoint: 'http://localhost:4318',
+    serviceName: 'serviceName',
+  },
+  metrics: {
+    exportIntervalMillis: 1_000,
+  },
+  profiling: {
+    callstackInterval: 10,
+    collectionDuration: 1_000,
+    resourceFactory: emptyResource,
+  },
+  tracing: {
+    captureHttpRequestUriParams: ['id'],
+    instrumentations: [],
+    propagatorFactory: defaultPropagatorFactory,
+    serverTimingEnabled: true,
+    spanExporterFactory: () => [],
+    spanProcessorFactory: () => [],
+    tracerConfig: { resource: emptyResource() },
+  },
 };
 
-const exportIntervalMillis = 'exportInterval';
-CONFIG.metrics = {
-  exportIntervalMillis,
-};
+interface SignalMocks {
+  start: {
+    logging: Mock<typeof logging.startLogging>;
+    metrics: Mock<typeof metrics.startMetrics>;
+    profiling: Mock<typeof profiling.startProfiling>;
+    tracing: Mock<typeof tracing.startTracing>;
+  };
+  stop: {
+    logging: Mock<ReturnType<typeof logging.startLogging>['stop']>;
+    metrics: Mock<ReturnType<typeof metrics.startMetrics>['stop']>;
+    profiling: Mock<ReturnType<typeof profiling.startProfiling>['stop']>;
+    tracing: Mock<typeof tracing.stopTracing>;
+  };
+}
 
-const callstackInterval = 'callstackInterval';
-const collectionDuration = 'collectionDuration';
-const resource = emptyResource();
-CONFIG.profiling = {
-  callstackInterval,
-  collectionDuration,
-  resourceFactory: () => resource,
-};
+function mockSignals() {
+  const stop: SignalMocks['stop'] = {
+    logging: mock.fn(async () => {}),
+    metrics: mock.fn(async () => {}),
+    profiling: mock.fn(async () => {}),
+    tracing: mock.method(tracing, 'stopTracing', async () => {}),
+  };
+  const start: SignalMocks['start'] = {
+    logging: mock.method(logging, 'startLogging', () => ({
+      stop: stop.logging,
+    })),
+    metrics: mock.method(metrics, 'startMetrics', () => ({
+      stop: stop.metrics,
+    })),
+    profiling: mock.method(profiling, 'startProfiling', () => ({
+      started: true,
+      memoryStarted: false,
+      stop: stop.profiling,
+    })),
+    tracing: mock.method(tracing, 'startTracing', () => true),
+  };
+  return { start, stop };
+}
 
-const captureHttpRequestUriParams = 'captureHttpRequestUriParams';
-const instrumentations = 'instrumentations';
-const propagatorFactory = 'propagatorFactory';
-const serverTimingEnabled = 'serverTimingEnabled';
-const spanExporterFactory = 'spanExporterFactory';
-const spanProcessorFactory = 'spanProcessorFactory';
-const tracerConfig = 'tracerConfig';
-CONFIG.tracing = {
-  captureHttpRequestUriParams,
-  instrumentations,
-  propagatorFactory,
-  serverTimingEnabled,
-  spanExporterFactory,
-  spanProcessorFactory,
-  tracerConfig,
-};
+function assertCalled(
+  mocks: SignalMocks['start' | 'stop'],
+  expected: (keyof SignalMocks['start'])[]
+) {
+  for (const signal of [
+    'tracing',
+    'metrics',
+    'profiling',
+    'logging',
+  ] as const) {
+    assert.equal(
+      mocks[signal].mock.callCount(),
+      expected.includes(signal) ? 1 : 0,
+      signal
+    );
+  }
+}
 
 describe('start', () => {
-  const signals = {};
-
-  const assertCalled = (
-    fns,
-    signals: ('tracing' | 'metrics' | 'profiling' | 'logging')[]
-  ) => {
-    const metrics = signals.includes('metrics');
-    const tracing = signals.includes('tracing');
-    const profiling = signals.includes('profiling');
-    const logging = signals.includes('logging');
-
-    if (metrics) {
-      assert(fns.metrics.mock.callCount() === 1);
-    } else {
-      assert(fns.metrics.mock.callCount() === 0);
-    }
-    if (profiling) {
-      assert(fns.profiling.mock.callCount() === 1);
-    } else {
-      assert(fns.profiling.mock.callCount() === 0);
-    }
-    if (tracing) {
-      assert(fns.tracing.mock.callCount() === 1);
-    } else {
-      assert(fns.tracing.mock.callCount() === 0);
-    }
-    if (logging) {
-      assert(fns.logging.mock.callCount() === 1);
-    } else {
-      assert(fns.logging.mock.callCount() === 0);
-    }
-  };
+  let signals: SignalMocks;
 
   beforeEach(utils.cleanEnvironment);
 
   beforeEach(() => {
-    signals.stop = {
-      logging: mock.fn(),
-      metrics: mock.fn(),
-      profiling: mock.fn(),
-      tracing: mock.method(tracing, 'stopTracing', () => {}),
-    };
-
-    signals.start = {
-      logging: mock.method(logging, 'startLogging', () => {
-        return { stop: signals.stop.logging };
-      }),
-      metrics: mock.method(metrics, 'startMetrics', () => {
-        return { stop: signals.stop.metrics };
-      }),
-      profiling: mock.method(profiling, 'startProfiling', () => {
-        return { started: true, stop: signals.stop.profiling };
-      }),
-      tracing: mock.method(tracing, 'startTracing', () => true),
-    };
+    signals = mockSignals();
   });
 
   afterEach(async () => {
@@ -257,6 +256,7 @@ describe('start', () => {
       assert.throws(
         () =>
           start({
+            // @ts-expect-error Exercise validation of invalid JavaScript input.
             extraneous: 'extraneous',
           }),
         /extraneous/
@@ -267,8 +267,8 @@ describe('start', () => {
   });
 
   describe('diagnostic logging', () => {
-    let setLoggerSpy: any;
-    let warnSpy: any;
+    let setLoggerSpy: Mock<typeof diag.setLogger>;
+    let warnSpy: Mock<typeof diag.warn>;
 
     beforeEach(() => {
       utils.cleanEnvironment();

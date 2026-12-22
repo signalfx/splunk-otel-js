@@ -142,7 +142,7 @@ function shouldInstrumentLifecycleHook (hookName, policy) {
   return policy.set.has(base)
 }
 
-class FastifyOtelInstrumentation extends InstrumentationBase {
+module.exports = class FastifyOtelInstrumentation extends InstrumentationBase {
   _requestHook = null
   _lifecycleHook = null
 
@@ -725,5 +725,5 @@ class FastifyOtelInstrumentation extends InstrumentationBase {
   }
 }
 
-module.exports = FastifyOtelInstrumentation
-module.exports.FastifyOtelInstrumentation = FastifyOtelInstrumentation
+/** @type {typeof import('./index')} */
+module.exports.FastifyOtelInstrumentation = module.exports

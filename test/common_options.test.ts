@@ -16,9 +16,11 @@
 
 import { describe, it } from 'node:test';
 import { strict as assert } from 'assert';
+import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
 import { parseOptionsAndConfigureInstrumentations } from '../src/instrumentations';
+import { OtlpHttpProfilingExporter } from '../src/profiling/OtlpHttpProfilingExporter';
 import { resourceFromAttributes } from '@opentelemetry/resources';
-import { exporterUrl } from './utils';
+import { exporterUrl, getMetricExporter } from './utils';
 
 describe('common options', () => {
   it('passes resource creation function to signals', () => {
@@ -119,28 +121,34 @@ describe('common options', () => {
         endpoint: 'http://localhost:4318',
       });
 
-    const spanExporter = tracingOptions.spanExporterFactory(tracingOptions)[0];
+    const spanExporters = tracingOptions.spanExporterFactory(tracingOptions);
+    assert.ok(Array.isArray(spanExporters));
     assert.strictEqual(
-      exporterUrl(spanExporter),
+      exporterUrl(spanExporters[0]),
       'http://localhost:4318/v1/traces'
     );
 
-    const metricsExporter =
-      metricsOptions.metricReaderFactory(metricsOptions)[0]['_exporter'];
+    const [reader] = metricsOptions.metricReaderFactory(metricsOptions);
     assert.strictEqual(
-      exporterUrl(metricsExporter),
+      exporterUrl(getMetricExporter(reader)),
       'http://localhost:4318/v1/metrics'
     );
 
-    const logsExporter =
-      loggingOptions.logRecordProcessorFactory(loggingOptions)[0]['_exporter'];
+    const processors = loggingOptions.logRecordProcessorFactory(loggingOptions);
+    assert.ok(Array.isArray(processors));
+    const [processor] = processors;
+    assert.ok(processor instanceof BatchLogRecordProcessor);
     assert.strictEqual(
-      exporterUrl(logsExporter),
+      exporterUrl(processor['_exporter']),
       'http://localhost:4318/v1/logs'
     );
 
-    const profilingUrl =
-      profilingOptions.exporterFactory(profilingOptions)[0]['_endpoint'];
-    assert.strictEqual(profilingUrl, 'http://localhost:4318/v1/logs');
+    const [profilingExporter] =
+      profilingOptions.exporterFactory(profilingOptions);
+    assert.ok(profilingExporter instanceof OtlpHttpProfilingExporter);
+    assert.strictEqual(
+      profilingExporter._endpoint,
+      'http://localhost:4318/v1/logs'
+    );
   });
 });

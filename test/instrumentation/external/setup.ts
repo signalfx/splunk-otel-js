@@ -71,28 +71,62 @@ export function setInstrumentation(instr: Instrumentation) {
   instrumentation = instr;
 }
 
+type SqliteCallback = (error: Error | null) => void;
+type SqliteStatementCallback = (
+  this: { changes: number; lastID: number },
+  error: Error | null,
+  rows: unknown[]
+) => void;
+type SqliteParameters =
+  | readonly unknown[]
+  | Record<string, unknown>
+  | string
+  | number
+  | boolean
+  | Buffer
+  | null;
+
 export class MockSqlite3Db {
-  constructor(_db, a, b) {
-    const callback = typeof b === 'function' ? b : a;
+  constructor(
+    _db: string,
+    modeOrCallback?: number | SqliteCallback,
+    done?: SqliteCallback
+  ) {
+    const callback =
+      done ??
+      (typeof modeOrCallback === 'function' ? modeOrCallback : undefined);
     setImmediate(() => callback?.(null));
   }
 
-  run(query, a, b) {
-    this._noop(query, a, b);
+  run(
+    query: string,
+    params?: SqliteParameters | SqliteStatementCallback,
+    done?: SqliteStatementCallback
+  ) {
+    this._noop(query, params, done);
   }
 
-  all(query, a, b) {
-    this._noop(query, a, b);
+  all(
+    query: string,
+    params?: SqliteParameters | SqliteStatementCallback,
+    done?: SqliteStatementCallback
+  ) {
+    this._noop(query, params, done);
   }
 
-  close(callback) {
+  close(callback?: SqliteCallback) {
     if (typeof callback === 'function') {
       callback(null);
     }
   }
 
-  _noop(_query, a, b) {
-    const callback = typeof b === 'function' ? b : a;
+  _noop(
+    _query: string,
+    params?: SqliteParameters | SqliteStatementCallback,
+    done?: SqliteStatementCallback
+  ) {
+    const callback =
+      done ?? (typeof params === 'function' ? params : undefined);
     setImmediate(() => callback?.call({ changes: 0, lastID: 0 }, null, []));
   }
 }

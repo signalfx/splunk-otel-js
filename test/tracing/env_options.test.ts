@@ -16,7 +16,7 @@
 
 import { strict as assert } from 'assert';
 import { test } from 'node:test';
-import { assertTracingPipeline } from './common';
+import { assertTracingPipeline, getTracerSampler } from './common';
 
 import { parseOptionsAndConfigureInstrumentations } from '../../src/instrumentations';
 import { startTracing, stopTracing } from '../../src/tracing';
@@ -40,7 +40,8 @@ test('Tracing: honors standard sampler env options', async () => {
 
   const provider = trace.getTracerProvider();
   assert(
-    provider.getTracer('test')['_sampler'] instanceof TraceIdRatioBasedSampler
+    getTracerSampler(provider.getTracer('test')) instanceof
+      TraceIdRatioBasedSampler
   );
 
   const unsampledRemoteParent = trace.setSpanContext(context.active(), {

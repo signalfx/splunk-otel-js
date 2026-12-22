@@ -43,6 +43,7 @@ const hasInterruptSampler = Number(process.versions.node.split('.')[0]) >= 24;
 let errors: unknown[][];
 
 beforeEach((t) => {
+  assert.ok('mock' in t);
   cleanEnvironment();
   process.env.SPLUNK_PROFILER_CONTEXT_SAMPLER = hasInterruptSampler
     ? 'v8_interrupt'
@@ -95,9 +96,7 @@ for (const mode of ['signal', 'v8_interrupt']) {
         process.execPath,
         [
           '--no-async-context-frame',
-          '--require',
-          require.resolve('ts-node/register/transpile-only'),
-          require.resolve('./fixtures/unsupported_async_context_frame.ts'),
+          require.resolve('./fixtures/unsupported_async_context_frame'),
         ],
         {
           encoding: 'utf8',
@@ -239,6 +238,7 @@ it('preserves application callback errors when span ID extraction or diagnostic 
     new SpanActivationRecordingContextManager(noopExtension()),
     new V8InterruptProfilingContextManager({
       ...noopExtension(),
+      getSampleCount: () => undefined,
       setContextStorage() {},
     }),
   ]) {

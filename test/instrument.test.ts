@@ -33,6 +33,7 @@ import {
   describe,
   it,
   mock,
+  type Mock,
 } from 'node:test';
 import { satisfies } from 'semver';
 import * as tracing from '../src/tracing';
@@ -42,12 +43,12 @@ import { withConfigFile } from './configuration/utils';
 import { cleanEnvironment } from './utils';
 
 describe('instrumentation', () => {
-  let startTracingMock;
+  let startTracingMock: Mock<typeof tracing.startTracing>;
 
   beforeEach(() => {
     delete require.cache[require.resolve('../src/instrument')];
     cleanEnvironment();
-    startTracingMock = mock.method(tracing, 'startTracing', () => {});
+    startTracingMock = mock.method(tracing, 'startTracing', () => true);
   });
 
   afterEach(async () => {
@@ -115,7 +116,7 @@ describe('package entry points', () => {
 
   before(() => {
     cleanEnvironment();
-    // Exercise the published entry points even when the SDK has not been compiled.
+    // Exercise the published entry points with the SDK emitted by the test build.
     cwd = mkdtempSync(join(tmpdir(), 'splunk-otel-preload-'));
     const pkg = join(cwd, 'node_modules', '@splunk', 'otel');
     mkdirSync(pkg, { recursive: true });
@@ -133,30 +134,21 @@ describe('package entry points', () => {
   after(() => rmSync(cwd, { force: true, recursive: true }));
 
   function run(args: string[], env: NodeJS.ProcessEnv = {}) {
-    const result = spawnSync(
-      process.execPath,
-      [
-        '--require',
-        require.resolve('ts-node/register/transpile-only'),
-        ...args,
-      ],
-      {
-        cwd,
-        env: {
-          ...process.env,
-          TS_NODE_PROJECT: require.resolve('../tsconfig.json'),
-          OTEL_SERVICE_NAME: 'preload-test',
-          OTEL_INSTRUMENTATION_COMMON_DEFAULT_ENABLED: 'false',
-          OTEL_INSTRUMENTATION_DNS_ENABLED: 'true',
-          OTEL_TRACES_EXPORTER: 'console',
-          OTEL_LOGS_EXPORTER: 'console',
-          SPLUNK_AUTOMATIC_LOG_COLLECTION: 'true',
-          ...env,
-        },
-        encoding: 'utf8',
-        timeout: 30_000,
-      }
-    );
+    const result = spawnSync(process.execPath, args, {
+      cwd,
+      env: {
+        ...process.env,
+        OTEL_SERVICE_NAME: 'preload-test',
+        OTEL_INSTRUMENTATION_COMMON_DEFAULT_ENABLED: 'false',
+        OTEL_INSTRUMENTATION_DNS_ENABLED: 'true',
+        OTEL_TRACES_EXPORTER: 'console',
+        OTEL_LOGS_EXPORTER: 'console',
+        SPLUNK_AUTOMATIC_LOG_COLLECTION: 'true',
+        ...env,
+      },
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
     if (result.error) throw result.error;
     return result;
   }

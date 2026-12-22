@@ -16,19 +16,16 @@
 
 import * as api from '@opentelemetry/api';
 import * as utils from './utils';
-import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { OTLPMetricExporter as OTLPHttpProtoMetricExporter } from '@opentelemetry/exporter-metrics-otlp-proto';
 import { _setDefaultOptions } from '../src/metrics';
 import { ConsoleMetricExporter } from '../src/metrics/ConsoleMetricExporter';
 import { strict as assert } from 'assert';
-import { describe, it, beforeEach, mock } from 'node:test';
+import { describe, it, beforeEach } from 'node:test';
 
 describe('metrics options', () => {
-  let logger;
+  let logger: ReturnType<typeof utils.createMockDiagLogger>;
   beforeEach(() => {
-    logger = {
-      warn: mock.fn(),
-    };
+    logger = utils.createMockDiagLogger();
     api.diag.setLogger(logger, api.DiagLogLevel.ALL);
     // Setting logger logs stuff. Cleaning that up.
     logger.warn.mock.resetCalls();
@@ -41,8 +38,9 @@ describe('metrics options', () => {
       const readers = options.metricReaderFactory(options);
 
       assert.deepStrictEqual(readers.length, 1);
-      assert(readers[0] instanceof PeriodicExportingMetricReader);
-      assert(readers[0]['_exporter'] instanceof ConsoleMetricExporter);
+      assert(
+        utils.getMetricExporter(readers[0]) instanceof ConsoleMetricExporter
+      );
     });
 
     it('accepts multiple keys', () => {
@@ -52,8 +50,13 @@ describe('metrics options', () => {
 
       assert.deepStrictEqual(readers.length, 2);
 
-      assert(readers[0]['_exporter'] instanceof OTLPHttpProtoMetricExporter);
-      assert(readers[1]['_exporter'] instanceof ConsoleMetricExporter);
+      assert(
+        utils.getMetricExporter(readers[0]) instanceof
+          OTLPHttpProtoMetricExporter
+      );
+      assert(
+        utils.getMetricExporter(readers[1]) instanceof ConsoleMetricExporter
+      );
     });
 
     it('does not create an exporter for none value', () => {
@@ -97,14 +100,16 @@ describe('metrics options', () => {
       process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'grpc';
       const options = _setDefaultOptions();
       const [reader] = options.metricReaderFactory(options);
-      assert(reader['_exporter'] instanceof OTLPHttpProtoMetricExporter);
+      assert(
+        utils.getMetricExporter(reader) instanceof OTLPHttpProtoMetricExporter
+      );
     });
 
     it('is possible to use OTEL_EXPORTER_OTLP_ENDPOINT', () => {
       process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://foobar:4200';
       const options = _setDefaultOptions();
       const [reader] = options.metricReaderFactory(options);
-      const exporter = reader['_exporter'];
+      const exporter = utils.getMetricExporter(reader);
       assert(exporter instanceof OTLPHttpProtoMetricExporter);
       assert.deepStrictEqual(
         utils.exporterUrl(exporter),
@@ -141,7 +146,7 @@ describe('metrics options', () => {
 
       const options = _setDefaultOptions();
       const [reader] = options.metricReaderFactory(options);
-      const exporter = reader['_exporter'];
+      const exporter = utils.getMetricExporter(reader);
       assert(exporter instanceof OTLPHttpProtoMetricExporter);
 
       const headers = await utils.exporterHeaders(exporter);
@@ -160,7 +165,7 @@ describe('metrics options', () => {
 
       const options = _setDefaultOptions();
       const [reader] = options.metricReaderFactory(options);
-      const exporter = reader['_exporter'];
+      const exporter = utils.getMetricExporter(reader);
 
       const msg =
         'OTLP metric exporter factory: Realm value ignored (full endpoint URL has been specified).';

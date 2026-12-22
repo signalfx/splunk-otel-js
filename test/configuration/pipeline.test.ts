@@ -210,6 +210,7 @@ distribution:
   start();
   try {
     const http = configure.mock.calls[0].this;
+    assert.ok(http instanceof HttpDcInstrumentation);
     assert.deepEqual(
       http.getConfig().headersToSpanAttributes?.server?.requestHeaders,
       ['x-from-file']

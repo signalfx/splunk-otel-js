@@ -18,15 +18,18 @@ import {
   AggregationTemporality,
   InstrumentType,
   MetricReader,
+  PeriodicExportingMetricReader,
 } from '@opentelemetry/sdk-metrics';
 import { callWithTimeout, TimeoutError } from '@opentelemetry/core';
 import * as assert from 'assert';
 import * as childProcess from 'child_process';
 import { EventEmitter, once } from 'node:events';
+import { mock, type Mock } from 'node:test';
 import * as util from 'util';
 import { Writable } from 'stream';
 import {
   context,
+  type DiagLogger,
   ProxyTracerProvider,
   trace,
   TracerProvider,
@@ -68,6 +71,16 @@ export const sleep = (ms: number) => {
   return new Promise((r) => setTimeout(r, ms));
 };
 
+export function createMockDiagLogger() {
+  return {
+    error: mock.fn<DiagLogger['error']>(),
+    warn: mock.fn<DiagLogger['warn']>(),
+    info() {},
+    debug() {},
+    verbose() {},
+  } satisfies DiagLogger;
+}
+
 export class TestProfilingExporter implements ProfilingExporter {
   private readonly events = new EventEmitter();
   private readonly firstExport = {
@@ -108,9 +121,14 @@ export class TestMetricReader extends MetricReader {
   protected async onShutdown() {}
 }
 
+export function getMetricExporter(reader: MetricReader) {
+  assert.ok(reader instanceof PeriodicExportingMetricReader);
+  return reader['_exporter'];
+}
+
 export class TestLogStream {
   public stream: Writable;
-  public record = {};
+  public record: Record<string, unknown> = {};
 
   constructor() {
     this.stream = new Writable({
@@ -162,16 +180,23 @@ export function calledWithExactly(mocked: any, expected: any) {
   assert.ok(match, `Expected call with: ${JSON.stringify(expected)} not found`);
 }
 
-export function calledOnceWithMatch(mocked: any, match: object) {
+export function calledOnceWithMatch<
+  Options extends object,
+  Rest extends unknown[],
+>(
+  mocked: Mock<(options: Options, ...args: Rest) => unknown>,
+  expected: NoInfer<Partial<Options>>
+) {
+  const calls = mocked.mock.calls;
   assert.strictEqual(
-    mocked.mock.calls.length,
+    calls.length,
     1,
     'calledOnceWithMatch can only be used with a single call'
   );
 
-  const callArgs = mocked.mock.calls[0].arguments[0];
-  for (const key in match) {
-    assert.deepEqual(callArgs[key], match[key], `key ${key} does not match`);
+  const [actual] = calls[0].arguments;
+  for (const key in expected) {
+    assert.deepEqual(actual[key], expected[key], `key ${key} does not match`);
   }
 }
 
@@ -240,11 +265,17 @@ export function stopContainer(container: string) {
   run(`docker stop ${container}`);
 }
 
-export function getSpanProcessors(tracerProvider: TracerProvider) {
-  const proxy = tracerProvider as ProxyTracerProvider;
-  const provider = proxy.getDelegate() as SdkTracerProvider;
+export function getSdkTracerProvider(tracerProvider: TracerProvider) {
+  assert.ok(tracerProvider instanceof ProxyTracerProvider);
+  const provider = tracerProvider.getDelegate();
+  assert.ok(provider instanceof SdkTracerProvider);
+  return provider;
+}
 
-  return provider['_activeSpanProcessor']['_spanProcessors'];
+export function getSpanProcessors(tracerProvider: TracerProvider) {
+  return getSdkTracerProvider(tracerProvider)['_activeSpanProcessor'][
+    '_spanProcessors'
+  ];
 }
 
 export function detectResource() {

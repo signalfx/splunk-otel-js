@@ -185,6 +185,17 @@ function createPatchedConnection(
 
 // Use mysql2's real prepare/execute commands and binary serializer, without a
 // server. Only command transport and the server's completion are stubbed.
+interface DriverPreparedStatement {
+  execute(
+    parameters: unknown[],
+    callback: CommandCallback
+  ): {
+    parameters: unknown[];
+    start(packet: undefined, connection: object): void;
+    onResult: CommandCallback;
+  };
+}
+
 function createDriverConnection() {
   const mysqlDirectory = dirname(require.resolve('mysql2'));
   const Connection = require(join(mysqlDirectory, 'lib/connection.js'));
@@ -195,9 +206,9 @@ function createDriverConnection() {
   EventEmitter.call(connection);
   connection.config = new ConnectionConfig({ database: 'test' });
   connection._statements = new Map();
-  connection.addCommand = (command) => command;
+  connection.addCommand = <Command>(command: Command) => command;
   let packet: Buffer | undefined;
-  connection.writePacket = (value) => {
+  connection.writePacket = (value: { buffer: Buffer }) => {
     // mysql2 writes the protocol header in the transport layer, which is
     // stubbed here. Compare just the serialized command and parameters.
     packet = Buffer.from(value.buffer.subarray(4));
@@ -206,12 +217,16 @@ function createDriverConnection() {
   return {
     Connection,
     execute(parameters: unknown[]) {
-      let statement;
-      const prepare = connection.prepare('SELECT ?', (err, result) => {
-        assert.ifError(err);
-        statement = result;
-      });
+      let statement: DriverPreparedStatement | undefined;
+      const prepare = connection.prepare(
+        'SELECT ?',
+        (err: Error | null, result?: DriverPreparedStatement) => {
+          assert.ifError(err);
+          statement = result;
+        }
+      );
       prepare.prepareDone(connection);
+      assert.ok(statement);
       const command = statement.execute(parameters, (err) => {
         assert.ifError(err);
       });

@@ -158,6 +158,7 @@
   "devDependencies": {
     "@elastic/elasticsearch": "^7.17.11",
     "@types/bunyan": "1.8.11",
+    "@types/node": "22.15.35",
     "@types/semver": "^7.8.0",
     "bunyan": "1.8.15",
     "cross-env": "^10.1.0",
@@ -174,8 +175,7 @@
     "redis": "^3.1.2",
     "rxjs": "^7.8.2",
     "semver": "^7.8.5",
-    "ts-node": "^10.9.2",
-    "typescript": "6.0.2",
+    "typescript": "7.1.2",
     "winston": "3.10.0"
   },
   "peerDependencies": {

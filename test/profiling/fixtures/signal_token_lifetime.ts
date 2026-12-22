@@ -49,7 +49,7 @@ function useSecondSlot() {
 }
 
 async function main() {
-  const gc: ((options?: { type: 'minor' }) => void) | undefined = global.gc;
+  const gc = global.gc;
   assert.ok(gc);
   storage.run(1, () => extension.setContextStorage(storage));
   // Leave two slots available in the real registry.

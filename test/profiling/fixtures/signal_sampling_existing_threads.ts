@@ -59,9 +59,7 @@ async function workerMain() {
 }
 
 function startWorker() {
-  const worker = new Worker(__filename, {
-    execArgv: ['--require', require.resolve('ts-node/register/transpile-only')],
-  });
+  const worker = new Worker(__filename, {});
   const messages = new Map<WorkerMessage['type'], WorkerMessage>();
   const pending = new Map<
     WorkerMessage['type'],
