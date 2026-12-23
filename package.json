@@ -23,6 +23,7 @@
     "packages/*"
   ],
   "files": [
+    "splunk-otel.spdx.json",
     "binding.gyp",
     "prebuilds",
     "protos",
@@ -65,6 +66,8 @@
     "compile:workspaces": "npm run --ws compile --",
     "compile:all": "npm run compile && npm run compile:workspaces",
     "gen-metadata": "node scripts/generate-metadata-yaml.js",
+    "sbom": "node scripts/generate-sbom.mjs",
+    "test:sbom": "node --test test/sbom/*.test.mjs",
     "package:cloudfoundry": "node scripts/package-cloudfoundry.mjs",
     "test:cloudfoundry": "node --test test/cloudfoundry/*.test.mjs",
     "prepare-release-artifact": "node scripts/prepare-release-artifact.mjs",

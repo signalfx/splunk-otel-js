@@ -49,8 +49,10 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.value }}
         run: |
           test "$(unzip -p "dist/splunk-otel-js-cloudfoundry-${RELEASE_VERSION}.zip" VERSION)" = "$RELEASE_VERSION"
+      - name: Extract SBOM from package
+        run: tar -xOf dist/splunk-otel-${{ steps.version.outputs.value }}.tgz package/splunk-otel.spdx.json > dist/splunk-otel.spdx.json
       - name: Generate checksums
-        run: (cd dist && shasum -a 256 *.tgz *.zip) > dist/checksums.txt
+        run: (cd dist && shasum -a 256 *.tgz *.zip *.spdx.json) > dist/checksums.txt
       - name: Generate release notes
         id: release-notes
         run: |
